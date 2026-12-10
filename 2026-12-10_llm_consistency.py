@@ -15,7 +15,9 @@
 # 주의: 원본 및 Trial 파일은 수정하지 않는다. 기존 출력 파일도 덮어쓰지 않는다.
 #       원본 식별키가 중복되거나 비어 있으면 오류로 중단한다.
 #       원본에 없는 Trial 행은 검토 대상에 기록하되 평가 분모에 포함하지 않는다.
-#       일관성은 정확도가 아니며, 수동검토 결과로 정확도를 별도 검증해야 한다.
+#       AI 권고판별은 유효 판별의 최빈값(동률/유효값 없음은 보류)이다.
+#       수동검토 시트의 공통코드 여부에는 권고값을 미리 채운다.
+#       담당자 판별은 공란이며, 일관성과 정확도는 별도로 검증해야 한다.
 # =============================================================================
 
 import argparse
@@ -187,9 +189,9 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
         if complete:
             complete_counts.append(counts)
 
-        # 검토용 권고값: 누락/오류, 동률, Y/N 충돌 시 보류.
-        # 실제 최빈값은 별도 항목으로 보존한다.
-        recommendation = modes[0] if complete and len(modes) == 1 and not yn_conflict else "보류"
+        # 권고값: 유효 판별의 최빈값. 동률 또는 유효 판별 없음은 보류.
+        # 누락/오류 및 Y/N 충돌은 별도 검토사유로 유지한다.
+        recommendation = modes[0] if len(modes) == 1 else "보류"
         issues = []
         if conflict:
             issues.append("Y/N 충돌" if yn_conflict else "판별 불일치")
@@ -225,7 +227,16 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
         chosen = next((trials[s][key]["근거"] for s in sheets
                        if key in trials[s] and trials[s][key]["판별"] == recommendation
                        and trials[s][key]["근거"].strip()), "")
-        manual.append({**metadata, "AI 권고판별": recommendation,
+        # 수동검토 시트의 원본 공통코드 여부 컬럼에 AI 권고값을 미리 채운다.
+        # 담당자 판별은 독립적인 수동 검토를 위해 공란으로 유지한다.
+        manual_metadata = dict(metadata)
+        decision_headers = [h for h in manual_metadata
+                            if norm_header(h) == norm_header("공통코드 여부")]
+        if not decision_headers:
+            decision_headers = ["공통코드 여부"]
+        for h in decision_headers:
+            manual_metadata[h] = recommendation
+        manual.append({**manual_metadata, "AI 권고판별": recommendation,
                        "일치율(전체실행)": top / n, "최빈값": "/".join(modes),
                        "검토사유": "; ".join(issues), "판별근거(대표)": chosen,
                        **{f"판별:{s}": v if v is not None else invalids[s][key]
@@ -292,7 +303,7 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
             ("검토 및 개선사항", pd.DataFrame({
                 "항목": ["평가 해석", "권고판별 규칙", "개선사항(담당자 작성)"],
                 "내용": ["일관성은 정확도가 아님. 수동검토 필요.",
-                         "동률·Y/N 충돌·누락/오류가 있으면 보류. 최빈값은 별도 표시.",
+                         "유효 판별의 최빈값을 권고. 동률 또는 유효 판별 없음은 보류. 충돌·누락은 별도 검토.",
                          ""]})),
         ]
         row = 0
