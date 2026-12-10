@@ -20,6 +20,7 @@
 #       검토필요대상: 모든 실행이 유효하고 동일한 경우를 제외한 대상 및 원본 외 반환.
 #       수동검토는 AI 결과 없이 원본 정보와 빈 공통코드 여부/검토비고만 제공.
 #       전체판별결과의 문제 행은 연노랑, Y/N 충돌 셀 및 오류 셀은 연빨강.
+#       내부 계산용 완전일치/판별불일치/Y-N 충돌/횟수 등의 컬럼은 출력하지 않는다.
 #       일관성은 정확도가 아니다.
 # =============================================================================
 
@@ -310,8 +311,19 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
                         and ("일치율" in str(ws.cell(j, 1).value) or "누락률" in str(ws.cell(j, 1).value))):
                         cell.number_format = "0.0%"
             row += len(frame) + 4
+        # 내부 계산 변수는 유지하고, 사람이 검토할 핵심 컬럼만 출력한다.
+        internal_cols = ["완전일치", "판별불일치", "Y/N 충돌", "유효실행수",
+                         "미확인수", "일치율(유효실행)", "Y 횟수", "N 횟수", "보류 횟수"]
         frames = {"02_전체판별결과": details, "03_검토필요대상": review, "04_수동검토": manual}
         for name, frame in frames.items():
+            frame = frame.drop(columns=internal_cols, errors="ignore").rename(
+                columns={"일치율(전체실행)": "일치율"})
+            if name in ("02_전체판별결과", "03_검토필요대상"):
+                # 원본에서 가져온 미작성 판별/그룹 컬럼은 비교 시트에서 제외.
+                unused = {"공통코드여부", "공통그룹여부", "공통여부", "코드그룹",
+                          "공통코드그룹", "공통그룹"}
+                frame = frame.drop(columns=[h for h in frame.columns
+                                            if norm_header(h) in unused])
             frame.to_excel(writer, sheet_name=name, index=False)
             ws = writer.sheets[name]
             ws.freeze_panes = "A2"
@@ -342,7 +354,7 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
                 red = PatternFill("solid", fgColor="F4CCCC")
                 trial_cols = [(i, h) for i, h in enumerate(frame.columns, 1)
                               if h.startswith("판별:")]
-                for r, item in enumerate(frame.to_dict("records"), 2):
+                for r, item in enumerate(details.to_dict("records"), 2):
                     if not item["완전일치"]:
                         for cell in ws[r]:
                             cell.fill = yellow
