@@ -15,9 +15,12 @@
 # 주의: 원본 및 Trial 파일은 수정하지 않는다. 기존 출력 파일도 덮어쓰지 않는다.
 #       원본 식별키가 중복되거나 비어 있으면 오류로 중단한다.
 #       원본에 없는 Trial 행은 검토 대상에 기록하되 평가 분모에 포함하지 않는다.
-#       AI 권고판별은 유효 판별의 최빈값(동률/유효값 없음은 보류)이다.
-#       수동검토 시트의 공통코드 여부에는 권고값을 미리 채운다.
-#       담당자 판별은 공란이며, 일관성과 정확도는 별도로 검증해야 한다.
+#       최빈판별: 유효 판별 중 최빈값(동률은 Y/N 등으로 표시, 유효값 없으면 공란).
+#       안정성기반판별: 동률, Y/N 충돌, 누락/오류가 있으면 보류.
+#       검토필요대상: 모든 실행이 유효하고 동일한 경우를 제외한 대상 및 원본 외 반환.
+#       수동검토는 AI 결과 없이 원본 정보와 빈 공통코드 여부/검토비고만 제공.
+#       전체판별결과의 문제 행은 연노랑, Y/N 충돌 셀 및 오류 셀은 연빨강.
+#       일관성은 정확도가 아니다.
 # =============================================================================
 
 import argparse
@@ -189,9 +192,9 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
         if complete:
             complete_counts.append(counts)
 
-        # 권고값: 유효 판별의 최빈값. 동률 또는 유효 판별 없음은 보류.
-        # 누락/오류 및 Y/N 충돌은 별도 검토사유로 유지한다.
-        recommendation = modes[0] if len(modes) == 1 else "보류"
+        # 최빈판별과 보수적인 안정성기반판별을 분리한다.
+        mode_label = "/".join(modes)
+        stable_label = modes[0] if complete and len(modes) == 1 and not yn_conflict else "보류"
         issues = []
         if conflict:
             issues.append("Y/N 충돌" if yn_conflict else "판별 불일치")
@@ -200,14 +203,12 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
         for s in sheets:
             if key in invalids[s]:
                 issues.append(f"{s}: {invalids[s][key]}")
-        if recommendation == "보류" and not issues:
-            issues.append("보류 판별 검토")
         row = dict(metadata)
         for s, value in zip(sheets, values):
             row[f"판별:{s}"] = value if value is not None else invalids[s][key]
         row.update({v + " 횟수": counts[v] for v in LABELS})
         row.update({"유효실행수": valid_n, "미확인수": n - valid_n,
-                    "최빈값": "/".join(modes), "AI 권고판별": recommendation,
+                    "최빈판별": mode_label, "안정성기반판별": stable_label,
                     "일치율(전체실행)": top / n,
                     "일치율(유효실행)": top / valid_n if valid_n else None,
                     "완전일치": full_agreement, "판별불일치": conflict,
@@ -219,29 +220,17 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
                 (f"[행 {e['엑셀행']}, 값 {e['판별']}] " if len(items) > 1 or key in invalids[s] else "")
                 + e["근거"] for e in items)
         details.append(row)
-        if issues:
+        if not full_agreement:
             review.append({**row, **reasons, "문제실행": "",
                            "Trial 엑셀행": "", "반환값": "", "반환근거": ""})
-        # 근거는 실제 실행에서 복사하며 요약·생성하지 않는다.
-        # 권고판별과 같은 값이 없으면 임의 근거를 붙이지 않는다.
-        chosen = next((trials[s][key]["근거"] for s in sheets
-                       if key in trials[s] and trials[s][key]["판별"] == recommendation
-                       and trials[s][key]["근거"].strip()), "")
-        # 수동검토 시트의 원본 공통코드 여부 컬럼에 AI 권고값을 미리 채운다.
-        # 담당자 판별은 독립적인 수동 검토를 위해 공란으로 유지한다.
-        manual_metadata = dict(metadata)
-        decision_headers = [h for h in manual_metadata
-                            if norm_header(h) == norm_header("공통코드 여부")]
-        if not decision_headers:
-            decision_headers = ["공통코드 여부"]
-        for h in decision_headers:
-            manual_metadata[h] = recommendation
-        manual.append({**manual_metadata, "AI 권고판별": recommendation,
-                       "일치율(전체실행)": top / n, "최빈값": "/".join(modes),
-                       "검토사유": "; ".join(issues), "판별근거(대표)": chosen,
-                       **{f"판별:{s}": v if v is not None else invalids[s][key]
-                          for s, v in zip(sheets, values)},
-                       "담당자 판별": "", "검토비고": ""})
+        # 독립 수동검토: AI 결과, 일치율, 근거는 제공하지 않는다.
+        # 원본의 업무 메타데이터와 실제 데이터값만 유지한다.
+        excluded = {"공통코드여부", "공통그룹여부", "공통여부", "코드그룹",
+                    "공통코드그룹", "공통그룹", "표준화비고", "비고", "판별근거",
+                    "ai판별근거", "ai권고판별", "최빈판별", "최빈값", "안정성기반판별"}
+        manual_metadata = {h: v for h, v in metadata.items()
+                           if norm_header(h) not in excluded}
+        manual.append({**manual_metadata, "공통코드 여부": "", "검토비고": ""})
     for e in extras:
         review.append(e)
 
@@ -258,31 +247,18 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
                       "일치수": matches, "일치율(공통유효)": agreement,
                       "일치율(전체원본)": matches / m})
 
-    kappa = None
-    if complete_counts:
-        c = len(complete_counts)
-        observed = sum(sum(x[v] * (x[v] - 1) for v in LABELS)
-                       / (n * (n - 1)) for x in complete_counts) / c
-        expected = sum((sum(x[v] for x in complete_counts) / (c * n)) ** 2
-                       for v in LABELS)
-        if expected < 1:
-            kappa = (observed - expected) / (1 - expected)
-    pv = [p["일치율(공통유효)"] for p in pairs if p["일치율(공통유효)"] is not None]
+    # 평가요약은 비전문가도 이해할 수 있는 핵심 지표만 표시.
+    full_count = sum(r["완전일치"] for r in details)
     summary = [
-        ("원본 후보 수", m), ("실행 횟수", n),
-        ("전체 실행 유효 대상 수", len(complete_counts)),
-        ("완전 일치 수", sum(r["완전일치"] for r in details)),
-        ("완전 일치율", sum(r["완전일치"] for r in details) / m),
-        ("평균 최빈값 일치율(전체실행)", sum(r["일치율(전체실행)"] for r in details) / m),
-        ("평균 실행쌍 일치율(공통유효)", sum(pv) / len(pv) if pv else None),
-        ("평균 실행쌍 일치율(전체원본)", sum(p["일치율(전체원본)"] for p in pairs) / len(pairs)),
-        ("판별 불일치 대상 수", sum(r["판별불일치"] for r in details)),
+        ("원본 후보 수", m),
+        ("실행 횟수", n),
+        ("모든 실행 판별이 동일한 대상 수", full_count),
+        ("완전 일치율", full_count / m),
+        ("평균 일치율", sum(r["일치율(전체실행)"] for r in details) / m),
+        ("검토 필요 원본 대상 수", m - full_count),
         ("Y/N 충돌 대상 수", sum(r["Y/N 충돌"] for r in details)),
-        ("유효 판별 누락률(오류 포함)", sum(r["미확인수"] for r in details) / (m * n)),
-        ("모든 실행 유효 판별 누락 대상 수", sum(r["유효실행수"] == 0 for r in details)),
-        ("검토 필요 원본 대상 수", sum(bool(r["검토사유"]) for r in details)),
-        ("원본외/키공란 반환 행수", len(extras)),
-        ("Fleiss Kappa", kappa), ("Kappa 평가 대상 수", len(complete_counts)),
+        ("누락 또는 오류가 있는 대상 수", sum(r["미확인수"] > 0 for r in details)),
+        ("원본 외 또는 식별키 공란 반환 행수", len(extras)),
     ]
     detail_df = pd.DataFrame(details)
     review_cols = list(detail_df.columns) + [f"판별근거:{s}" for s in sheets] + [
@@ -296,15 +272,26 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         summary_name = "01_평가요약"
         sections = [
-            ("전체 평가 지표", summary),
-            ("실행별 Y/N/보류 통계 (원본 후보 수 기준)", stats),
-            ("실행 간 일치도 (공통 유효 대상 기준)", matrix),
-            ("실행쌍별 비교 대상 및 일치도", pairs),
-            ("검토 및 개선사항", pd.DataFrame({
-                "항목": ["평가 해석", "권고판별 규칙", "개선사항(담당자 작성)"],
-                "내용": ["일관성은 정확도가 아님. 수동검토 필요.",
-                         "유효 판별의 최빈값을 권고. 동률 또는 유효 판별 없음은 보류. 충돌·누락은 별도 검토.",
-                         ""]})),
+            ("시트 구성 및 판별 기준", pd.DataFrame({
+                "항목": ["01_평가요약", "02_전체판별결과", "03_검토필요대상",
+                         "04_수동검토", "최빈판별", "안정성기반판별",
+                         "완전 일치율", "평균 일치율", "색상 기준", "해석 주의"],
+                "내용": [
+                    "전체 반복 판별의 일치율 및 실행별 Y/N/보류 건수.",
+                    "원본 후보 전체와 실행별 판별값 및 두 가지 종합 판별 결과.",
+                    "모든 실행이 유효하고 동일한 대상만 제외. 누락·중복·공란·비정상값과 원본 외 반환도 포함.",
+                    "원본 데이터만 보고 사람이 독립 판별. 공통코드 여부와 검토비고를 직접 작성.",
+                    "유효 판별 중 가장 많이 나온 값. 동률은 Y/N 등으로 표시하며 유효값이 없으면 공란.",
+                    "모든 실행이 유효하고 최빈값이 단일하며 Y/N 충돌이 없으면 최빈값, 그 외에는 보류.",
+                    "모든 실행에서 동일한 유효 판별을 받은 후보 수 / 전체 원본 후보 수.",
+                    "후보별 최빈값 횟수 / 전체 실행 횟수의 평균. 누락도 분모에 포함.",
+                    "2번 시트: 연노랑은 검토 필요 행, 연빨강은 Y/N 충돌 또는 누락·중복·공란·비정상값 셀.",
+                    "일치율은 반복 판별의 안정성을 나타내며 정확도를 보장하지 않음.",
+                ]})),
+            ("핵심 평가 지표", summary),
+            ("실행별 판별 건수", stats[["실행", "Y", "N", "보류", "유효판별수",
+                                      "누락", "중복", "공란", "비정상값", "원본외/키공란 행수"]]),
+            ("개선사항 (담당자 작성)", pd.DataFrame({"내용": [""]})),
         ]
         row = 0
         for title, frame in sections:
@@ -343,12 +330,26 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
                             ColorScaleRule(start_type="num", start_value=0, start_color="F4CCCC",
                                            mid_type="num", mid_value=0.6, mid_color="FFF2CC",
                                            end_type="num", end_value=1, end_color="D9EAD3"))
-                if name == "04_수동검토" and h == "담당자 판별" and ws.max_row >= 2:
+                if name == "04_수동검토" and h == "공통코드 여부" and ws.max_row >= 2:
                     dv = DataValidation(type="list", formula1='"Y,N,보류"', allow_blank=True)
                     dv.showErrorMessage = True
                     dv.error = "Y, N, 보류 중 하나를 선택하세요."
                     ws.add_data_validation(dv)
                     dv.add(f"{letter}2:{letter}{ws.max_row}")
+            if name == "02_전체판별결과":
+                # 문제 행 전체를 연노랑으로, 해당 실행 결과 셀을 연빨강으로 강조.
+                yellow = PatternFill("solid", fgColor="FFF2CC")
+                red = PatternFill("solid", fgColor="F4CCCC")
+                trial_cols = [(i, h) for i, h in enumerate(frame.columns, 1)
+                              if h.startswith("판별:")]
+                for r, item in enumerate(frame.to_dict("records"), 2):
+                    if not item["완전일치"]:
+                        for cell in ws[r]:
+                            cell.fill = yellow
+                    for i, h in trial_cols:
+                        value = item[h]
+                        if value not in LABELS or (item["Y/N 충돌"] and value in ("Y", "N")):
+                            ws.cell(r, i).fill = red
         for ws in writer.sheets.values():
             for col in ws.columns:
                 width = min(55, max(12, max(len(str(c.value or "")) for c in col) + 3))
@@ -358,7 +359,13 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
                     if c.data_type == "f":
                         c.data_type = "s"
                     c.alignment = Alignment(vertical="top", wrap_text=True)
-        writer.sheets[summary_name].freeze_panes = "B3"
+        summary_ws = writer.sheets[summary_name]
+        summary_ws.column_dimensions["A"].width = 38
+        summary_ws.column_dimensions["B"].width = 92
+        # 설명 문장이 여러 줄이어도 잘리지 않도록 높이 확보.
+        for r in range(3, 13):
+            summary_ws.row_dimensions[r].height = 36
+        summary_ws.freeze_panes = "A3"
 
 
 def main():
@@ -391,7 +398,7 @@ def main():
         if not set(sheets).issubset(book.sheet_names):
             parser.error("지정한 Trial 시트가 존재하지 않습니다.")
         # 생성 열이 원본 열과 충돌하면 조용히 덮어쓰지 않고 중단.
-        reserved = {"유효실행수", "미확인수", "최빈값", "AI 권고판별", "완전일치",
+        reserved = {"유효실행수", "미확인수", "최빈값", "AI 권고판별", "최빈판별", "안정성기반판별", "완전일치",
                     "판별불일치", "Y/N 충돌", "검토사유", "판별근거(대표)", "담당자 판별",
                     "검토비고", "문제실행", "Trial 엑셀행", "반환값", "반환근거",
                     "일치율(전체실행)", "일치율(유효실행)"}
