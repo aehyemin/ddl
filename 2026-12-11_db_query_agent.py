@@ -3,10 +3,11 @@
 # 설정: 승인된 ODBC 연결 문자열. 스키마/테이블/컬럼은 DB 메타데이터로 자동 확인.
 # 스키마 미지정 테이블은 테이블/컬럼 조합이 유일할 때만 조회. 중복이면 보류 유지.
 # 보안: 조회 허용 객체만 접근 가능한 전용 읽기 계정 필수. 메타데이터 존재 확인은 별도 업무 승인 대체 불가.
-# Full Results: Batch Result Merger.Table 연결. Final Results: 전체 결과, Query Results: 상세 로그.
-# 두 출력은 인스턴스 캐시 공유. Langflow 실행 수명 및 중복 호출 여부는 현장 확인 필요.
-# 출력: Query Results -> Write File (db_query_result.xlsx)
-# 필요 패키지: pyodbc, pandas, lfx, sqlalchemy (SQLAlchemy URL 사용 시). DB 읽기 전용 계정 필수.
+# Full Results: Batch Result Merger.Table 연결. Saved Results 출력 실행 한 번으로 두 파일 저장.
+# Output Directory는 Langflow 서버에서 쓰기 가능한 경로. 실행별 하위 폴더에 final_result.xlsx, db_query_result.xlsx 저장.
+# 기존 두 Write File 연결 불필요. 출력 Table은 저장 경로 및 건수 요약.
+# 두 파일 저장은 동일 실행 결과 기반이며, 파일 쌍의 원자적 커밋 및 중간 체크포인트는 아직 미지원.
+# 필요 패키지: pyodbc, pandas, lfx, openpyxl, sqlalchemy (SQLAlchemy URL 사용 시). DB 읽기 전용 계정 필수.
 # 보안: 모델의 임의 SQL은 실행하지 않는다. 승인 대상의 정확한 집계 템플릿만 허용.
 #       SQL 및 DB 결과가 모델 입력으로 전달되므로 승인된 내부 모델만 사용.
 #       연결 문자열/비밀번호를 로그 또는 GitHub에 저장하지 않는다.
@@ -17,6 +18,8 @@
 import json
 import re
 import time
+from pathlib import Path
+from uuid import uuid4
 from datetime import datetime, timezone
 import pandas as pd
 from lfx.custom import Component
@@ -60,22 +63,77 @@ class DBQueryAgent(Component):
         SecretStrInput(name="connection_string", display_name="DB Connection String", required=True),
 
 
-        IntInput(name="max_candidates", display_name="Max Candidates", value=1),
+        StrInput(name="output_directory", display_name="Output Directory", value="./db_results", required=True),
+        IntInput(name="max_candidates", display_name="Max Candidates", value=0),
         IntInput(name="timeout_seconds", display_name="Query Timeout Seconds", value=30),
     ]
     outputs = [
-        Output(name="query_results", display_name="Query Results", method="query_output", group_outputs=True),
-        Output(name="final_results", display_name="Final Results", method="final_output", group_outputs=True),
+        Output(name="saved_results", display_name="Saved Results", method="save_results"),
     ]
-    _cached_logs = None
 
-    def query_output(self) -> DataFrame:
-        if self._cached_logs is None:
-            self._cached_logs = self.run_queries()
-        return self._cached_logs
+    def save_results(self) -> DataFrame:
+        # 한 출력 메서드에서 조회를 한 번만 실행하고 같은 로그로 최종 결과를 병합한다.
+        # 실행별 고유 폴더를 사용하여 이전 결과 덮어쓰기 및 다른 시행 혼합을 방지한다.
+        from openpyxl import Workbook
+        base = Path(self.output_directory).expanduser().resolve()
+        base.mkdir(parents=True, exist_ok=True)
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8]
+        run_dir = base / run_id
+        run_dir.mkdir(exist_ok=False)
+        logs = pd.DataFrame(self.run_queries())
+        final = pd.DataFrame(self.merge_final(logs))
+        # 문자열을 수식으로 실행하지 않도록 Excel writer에서 강제로 문자열 처리.
+        def write_table(frame, target):
+            temp = target.with_name(target.stem + ".tmp.xlsx")
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "Results"
+            def append_safe(values):
+                ws.append(values)
+                for cell in ws[ws.max_row]:
+                    if cell.data_type == "f":
+                        cell.data_type = "s"
+            append_safe([str(c) for c in frame.columns])
+            for row in frame.itertuples(index=False, name=None):
+                values = []
+                for v in row:
+                    if v is None or (pd.api.types.is_scalar(v) and pd.isna(v)):
+                        values.append(None)
+                    elif isinstance(v, (dict, list, tuple)):
+                        values.append(json.dumps(v, ensure_ascii=False, default=str))
+                    elif not isinstance(v, (str, int, float, bool)):
+                        values.append(str(v))
+                    else:
+                        values.append(v)
+                for v in values:
+                    if isinstance(v, str) and len(v) > 32767:
+                        raise ValueError("Excel 셀 길이 제한 초과: 저장 중단")
+                append_safe(values)
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = ws.dimensions
+            wb.save(temp)
+            return temp
+        log_path = run_dir / "db_query_result.xlsx"
+        final_path = run_dir / "final_result.xlsx"
+        # 두 임시 파일 작성에 모두 성공한 뒤 최종 이름으로 변경.
+        log_tmp = write_table(logs, log_path)
+        final_tmp = write_table(final, final_path)
+        log_tmp.replace(log_path)
+        final_tmp.replace(final_path)
+        summary = DataFrame([{
+            "run_id": run_id,
+            "전체 결과 행수": len(final),
+            "DB 조회 후보 행수": len(logs),
+            "DB 조회 성공 행수": int(logs["실행 상태"].eq("SUCCESS").sum()),
+            "재판별 성공 행수": int(logs["재판별 상태"].eq("SUCCESS").sum()),
+            "최종 결과 파일": str(final_path),
+            "DB 조회 로그 파일": str(log_path),
+        }])
+        self.status = f"저장 완료: {run_dir}"
+        return summary
 
-    def final_output(self) -> DataFrame:
-        logs = pd.DataFrame(self.query_output())
+    def merge_final(self, logs) -> DataFrame:
+        logs = pd.DataFrame(logs)
         full = pd.DataFrame(self.full_results).copy()
         def find(frame, name):
             hits = [c for c in frame.columns if "".join(str(c).split()).casefold() == "".join(name.split()).casefold()]
