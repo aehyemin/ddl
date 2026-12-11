@@ -6,7 +6,7 @@
 # Full Results: Batch Result Merger.Table 연결. Final Results: 전체 결과, Query Results: 상세 로그.
 # 두 출력은 인스턴스 캐시 공유. Langflow 실행 수명 및 중복 호출 여부는 현장 확인 필요.
 # 출력: Query Results -> Write File (db_query_result.xlsx)
-# 필요 패키지: pyodbc, pandas, lfx. DB 읽기 전용 계정 필수.
+# 필요 패키지: pyodbc, pandas, lfx, sqlalchemy (SQLAlchemy URL 사용 시). DB 읽기 전용 계정 필수.
 # 보안: 모델의 임의 SQL은 실행하지 않는다. 승인 대상의 정확한 집계 템플릿만 허용.
 #       SQL 및 DB 결과가 모델 입력으로 전달되므로 승인된 내부 모델만 사용.
 #       연결 문자열/비밀번호를 로그 또는 GitHub에 저장하지 않는다.
@@ -56,7 +56,7 @@ class DBQueryAgent(Component):
         DataFrameInput(name="source_table", display_name="Query Candidates", required=True),
         DataFrameInput(name="full_results", display_name="Full Results", required=True),
         HandleInput(name="model", display_name="Language Model", input_types=["LanguageModel"], required=True),
-        SecretStrInput(name="connection_string", display_name="ODBC Connection String", required=True),
+        SecretStrInput(name="connection_string", display_name="DB Connection String", required=True),
 
 
         IntInput(name="max_candidates", display_name="Max Candidates", value=1),
@@ -151,7 +151,19 @@ class DBQueryAgent(Component):
                 secret = self.connection_string
                 if hasattr(secret, "get_secret_value"):
                     secret = secret.get_secret_value()
-                conn = pyodbc.connect(secret, timeout=self.timeout_seconds, autocommit=True)
+                # SQLAlchemy URL을 pyodbc 연결 인자로 변환한다.
+                # URL 디코딩 및 드라이버/인증 옵션은 SQLAlchemy dialect에 위임.
+                if secret.strip().lower().startswith("mssql+pyodbc://"):
+                    from sqlalchemy import create_engine
+                    engine = create_engine(secret)
+                    try:
+                        args, kwargs = engine.dialect.create_connect_args(engine.url)
+                        kwargs.update(timeout=self.timeout_seconds, autocommit=True)
+                        conn = pyodbc.connect(*args, **kwargs)
+                    finally:
+                        engine.dispose()
+                else:
+                    conn = pyodbc.connect(secret, timeout=self.timeout_seconds, autocommit=True)
                 conn.timeout = self.timeout_seconds
                 cursor = conn.cursor()
                 stage = "DB 메타데이터 검증"
@@ -223,6 +235,11 @@ class DBQueryAgent(Component):
             except Exception as exc:
                 # 예외 메시지에 연결 문자열/데이터가 포함될 수 있으므로 클래스와 단계만 기록.
                 log["오류 단계"] = stage + ": " + type(exc).__name__
+                # 상세 메시지는 숨기고 안전한 SQLSTATE만 추가한다.
+                if isinstance(exc, pyodbc.Error) and exc.args:
+                    state = str(exc.args[0])
+                    if re.fullmatch(r"[0-9A-Z]{5}", state):
+                        log["오류 단계"] += " / SQLSTATE=" + state
                 if start is not None:
                     log["실행 시간(ms)"] = round((time.monotonic()-start)*1000)
                 if stage == "재판별":
