@@ -1,6 +1,7 @@
 # 목적: 보류 후보에 대해 LLM SQL 생성, 제한된 SQL 검증, MSSQL 실행, 재판별 및 로그를 통합.
 # 입력: DB Query Selector.Query Candidates, Language Model.Language Model
-# 설정: 승인된 ODBC 연결 문자열, DB System, Approved Schema. 테이블/컬럼 자동 인식.
+# 설정: 승인된 ODBC 연결 문자열. 스키마/테이블/컬럼은 DB 메타데이터로 자동 확인.
+# 스키마 미지정 테이블은 테이블/컬럼 조합이 유일할 때만 조회. 중복이면 보류 유지.
 # 보안: 조회 허용 객체만 접근 가능한 전용 읽기 계정 필수. 메타데이터 존재 확인은 별도 업무 승인 대체 불가.
 # Full Results: Batch Result Merger.Table 연결. Final Results: 전체 결과, Query Results: 상세 로그.
 # 두 출력은 인스턴스 캐시 공유. Langflow 실행 수명 및 중복 호출 여부는 현장 확인 필요.
@@ -55,8 +56,7 @@ class DBQueryAgent(Component):
         DataFrameInput(name="full_results", display_name="Full Results", required=True),
         HandleInput(name="model", display_name="Language Model", input_types=["LanguageModel"], required=True),
         SecretStrInput(name="connection_string", display_name="ODBC Connection String", required=True),
-        StrInput(name="allowed_system", display_name="DB System", required=True),
-        StrInput(name="allowed_schema", display_name="Approved Schema", value="dbo", required=True),
+
 
         IntInput(name="max_candidates", display_name="Max Candidates", value=1),
         IntInput(name="timeout_seconds", display_name="Query Timeout Seconds", value=30),
@@ -123,7 +123,7 @@ class DBQueryAgent(Component):
         if self.max_candidates > 0 and len(df) > self.max_candidates:
             raise ValueError("조회 후보 수가 Max Candidates를 초과합니다. 승인 범위를 확인하세요.")
         logs = []
-        log_cols = ["최초 판별","최초 판별근거","DB 조회 목적","생성 SQL","실행 SQL","실행 상태","실행 시작 UTC","실행 시간(ms)","조회 결과","조회 반환 행수","재판별","재판별 근거","재판별 상태","오류 단계"]
+        log_cols = ["최초 판별","최초 판별근거","DB 조회 목적","생성 SQL","실행 SQL","실행 상태","실행 시작 UTC","실행 시간(ms)","조회 결과","조회 반환 행수","재판별","재판별 근거","재판별 상태","오류 단계","대상 스키마","메타데이터 조회 SQL","메타데이터 조회 인자","대상 확인 결과"]
         if any(c in df.columns for c in log_cols):
             raise ValueError("입력에 로그 컬럼이 이미 있습니다.")
         for row in df.to_dict("records"):
@@ -137,17 +137,48 @@ class DBQueryAgent(Component):
             try:
                 if clean(row[decision]) != "보류" or clean(row[error]):
                     raise ValueError("정상 보류 행만 조회 가능")
-                if clean(row[system]) != clean(self.allowed_system):
-                    raise ValueError("DB 시스템 불일치")
                 parts = clean(row[table]).split(".")
-                if len(parts) == 1:
-                    schema, tbl = clean(self.allowed_schema), parts[0]
-                elif len(parts) == 2 and parts[0] == clean(self.allowed_schema):
-                    schema, tbl = parts
-                else:
-                    raise ValueError("승인 스키마 불일치")
+                if len(parts) not in (1, 2):
+                    raise ValueError("테이블명 형식 오류")
+                tbl = parts[-1]
+                requested_schema = parts[0] if len(parts) == 2 else None
+                identifier(tbl)
+                identifier(row[column])
+                if requested_schema is not None:
+                    identifier(requested_schema)
+                stage = "DB 연결"
+                secret = self.connection_string
+                if hasattr(secret, "get_secret_value"):
+                    secret = secret.get_secret_value()
+                conn = pyodbc.connect(secret, timeout=self.timeout_seconds, autocommit=True)
+                conn.timeout = self.timeout_seconds
+                cursor = conn.cursor()
+                stage = "DB 메타데이터 검증"
+                # 실제 조회 계정에 보이는 기본 테이블만 허용한다.
+                # 스키마가 명시되지 않으면 테이블/컬럼이 유일해야 한다.
+                metadata_sql = (
+                    "SELECT TOP (2) c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME "
+                    "FROM INFORMATION_SCHEMA.COLUMNS c "
+                    "JOIN INFORMATION_SCHEMA.TABLES t ON c.TABLE_CATALOG=t.TABLE_CATALOG "
+                    "AND c.TABLE_SCHEMA=t.TABLE_SCHEMA AND c.TABLE_NAME=t.TABLE_NAME "
+                    "WHERE t.TABLE_TYPE='BASE TABLE' AND c.TABLE_NAME=? AND c.COLUMN_NAME=?"
+                )
+                params = [tbl, clean(row[column])]
+                if requested_schema is not None:
+                    metadata_sql += " AND c.TABLE_SCHEMA=?"
+                    params.append(requested_schema)
+                log["메타데이터 조회 SQL"] = metadata_sql
+                log["메타데이터 조회 인자"] = json.dumps(params, ensure_ascii=False)
+                cursor.execute(metadata_sql, *params)
+                matches = cursor.fetchmany(2)
+                if len(matches) != 1:
+                    log["대상 확인 결과"] = "대상 없음" if not matches else "복수 스키마 후보: 자동 조회 중단"
+                    raise ValueError("조회 대상 불명확")
+                schema, tbl, actual_column = map(str, matches[0])
+                log["대상 스키마"] = schema
+                log["대상 확인 결과"] = "유일한 메타데이터 일치"
                 full_table = identifier(schema) + "." + identifier(tbl)
-                column_sql = identifier(row[column])
+                column_sql = identifier(actual_column)
                 sql_template = f"SELECT TOP (20) {column_sql} AS [value], COUNT_BIG(*) AS [frequency] FROM {full_table} GROUP BY {column_sql} ORDER BY [frequency] DESC;"
                 stage = "SQL 생성"
                 request = {"No":clean(row[no]),"trial":clean(row[trial]),"table":full_table,"column":column_sql,"reason":clean(row[reason]),"allowed_sql":sql_template}
@@ -162,17 +193,6 @@ class DBQueryAgent(Component):
                 if normalize_sql(sql) != normalize_sql(sql_template):
                     raise ValueError("허용 SQL 템플릿 불일치")
                 # 모델 문자열 대신 검증된 정규 템플릿을 실제 실행한다.
-                stage = "DB 연결"
-                secret = self.connection_string
-                if hasattr(secret,"get_secret_value"):
-                    secret = secret.get_secret_value()
-                conn = pyodbc.connect(secret, timeout=self.timeout_seconds, autocommit=True)
-                conn.timeout = self.timeout_seconds
-                cursor = conn.cursor()
-                stage = "DB 메타데이터 검증"
-                cursor.execute("SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?", schema, tbl, clean(row[column]))
-                if cursor.fetchone() is None:
-                    raise ValueError("DB 메타데이터에 대상 없음")
                 stage = "SQL 실행"
                 log["실행 SQL"] = sql_template
                 log["실행 시작 UTC"] = datetime.now(timezone.utc).isoformat()
