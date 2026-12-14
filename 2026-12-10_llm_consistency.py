@@ -17,8 +17,10 @@
 #       원본에 없는 Trial 행은 검토 대상에 기록하되 평가 분모에 포함하지 않는다.
 #       최빈판별: 유효 판별 중 최빈값(동률은 Y/N 등으로 표시, 유효값 없으면 공란).
 #       안정성기반판별: 동률, Y/N 충돌, 누락/오류가 있으면 보류.
-#       검토필요대상: 모든 실행이 유효하고 동일한 경우를 제외한 대상 및 원본 외 반환.
-#       수동검토는 AI 결과 없이 원본 정보와 빈 공통코드 여부/검토비고만 제공.
+#       2026-12-14 개선: 전체 시행 보류도 검토 대상으로 포함. 일치율 산식 유지.
+#       검토필요대상: 전 시행 Y 또는 전 시행 N인 후보만 제외. 원본 외 반환도 포함.
+#       수동검토는 검토 필요 원본 후보만 포함하며 AI 결과 없이 독립 검토한다.
+#       원본 외 반환은 검토필요대상에만 표시(원본 메타데이터 없음).
 #       전체판별결과의 문제 행은 연노랑, Y/N 충돌 셀 및 오류 셀은 연빨강.
 #       내부 계산용 완전일치/판별불일치/Y-N 충돌/횟수 등의 컬럼은 출력하지 않는다.
 #       일관성은 정확도가 아니다.
@@ -196,7 +198,11 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
         # 최빈판별과 보수적인 안정성기반판별을 분리한다.
         mode_label = "/".join(modes)
         stable_label = modes[0] if complete and len(modes) == 1 and not yn_conflict else "보류"
+        all_hold = complete and counts["보류"] == n
+        needs_review = not full_agreement or all_hold
         issues = []
+        if all_hold:
+            issues.append("전체 시행 보류")
         if conflict:
             issues.append("Y/N 충돌" if yn_conflict else "판별 불일치")
         if len(modes) > 1:
@@ -221,7 +227,7 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
                 (f"[행 {e['엑셀행']}, 값 {e['판별']}] " if len(items) > 1 or key in invalids[s] else "")
                 + e["근거"] for e in items)
         details.append(row)
-        if not full_agreement:
+        if needs_review:
             review.append({**row, **reasons, "문제실행": "",
                            "Trial 엑셀행": "", "반환값": "", "반환근거": ""})
         # 독립 수동검토: AI 결과, 일치율, 근거는 제공하지 않는다.
@@ -231,7 +237,8 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
                     "ai판별근거", "ai권고판별", "최빈판별", "최빈값", "안정성기반판별"}
         manual_metadata = {h: v for h, v in metadata.items()
                            if norm_header(h) not in excluded}
-        manual.append({**manual_metadata, "공통코드 여부": "", "검토비고": ""})
+        if needs_review:
+            manual.append({**manual_metadata, "공통코드 여부": "", "검토비고": ""})
     for e in extras:
         review.append(e)
 
@@ -250,13 +257,15 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
 
     # 평가요약은 비전문가도 이해할 수 있는 핵심 지표만 표시.
     full_count = sum(r["완전일치"] for r in details)
+    all_hold_count = sum(r["완전일치"] and r["안정성기반판별"] == "보류" for r in details)
     summary = [
         ("원본 후보 수", m),
         ("실행 횟수", n),
         ("모든 실행 판별이 동일한 대상 수", full_count),
         ("완전 일치율", full_count / m),
         ("평균 일치율", sum(r["일치율(전체실행)"] for r in details) / m),
-        ("검토 필요 원본 대상 수", m - full_count),
+        ("검토 필요 원본 대상 수", m - full_count + all_hold_count),
+        ("전체 시행 보류 대상 수", all_hold_count),
         ("Y/N 충돌 대상 수", sum(r["Y/N 충돌"] for r in details)),
         ("누락 또는 오류가 있는 대상 수", sum(r["미확인수"] > 0 for r in details)),
         ("원본 외 또는 식별키 공란 반환 행수", len(extras)),
@@ -265,7 +274,8 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
     review_cols = list(detail_df.columns) + [f"판별근거:{s}" for s in sheets] + [
         "문제실행", "Trial 엑셀행", "반환값", "반환근거"]
     return (pd.DataFrame(summary, columns=["지표", "값"]), detail_df,
-            pd.DataFrame(review, columns=review_cols), pd.DataFrame(manual),
+            pd.DataFrame(review, columns=review_cols),
+            pd.DataFrame(manual, columns=list(manual_metadata) + ["공통코드 여부", "검토비고"]),
             matrix.rename_axis("실행").reset_index(), pd.DataFrame(pairs))
 
 
@@ -280,8 +290,8 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
                 "내용": [
                     "전체 반복 판별의 일치율 및 실행별 Y/N/보류 건수.",
                     "원본 후보 전체와 실행별 판별값 및 두 가지 종합 판별 결과.",
-                    "모든 실행이 유효하고 동일한 대상만 제외. 누락·중복·공란·비정상값과 원본 외 반환도 포함.",
-                    "원본 데이터만 보고 사람이 독립 판별. 공통코드 여부와 검토비고를 직접 작성.",
+                    "모든 시행 Y 또는 모든 시행 N만 제외. 전체 시행 보류, 불일치, 누락·중복·공란·비정상값 및 원본 외 반환 포함.",
+                    "검토 필요 원본 후보만 제공. AI 결과 없이 독립 판별하며 공통코드 여부와 검토비고를 직접 작성. 원본 외 반환은 3번 시트에서 확인.",
                     "유효 판별 중 가장 많이 나온 값. 동률은 Y/N 등으로 표시하며 유효값이 없으면 공란.",
                     "모든 실행이 유효하고 최빈값이 단일하며 Y/N 충돌이 없으면 최빈값, 그 외에는 보류.",
                     "모든 실행에서 동일한 유효 판별을 받은 후보 수 / 전체 원본 후보 수.",
@@ -355,7 +365,7 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
                 trial_cols = [(i, h) for i, h in enumerate(frame.columns, 1)
                               if h.startswith("판별:")]
                 for r, item in enumerate(details.to_dict("records"), 2):
-                    if not item["완전일치"]:
+                    if not item["완전일치"] or item["안정성기반판별"] == "보류":
                         for cell in ws[r]:
                             cell.fill = yellow
                     for i, h in trial_cols:
