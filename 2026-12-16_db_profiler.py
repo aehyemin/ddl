@@ -1,10 +1,14 @@
 # 2026-12-16: 전체 후보 MSSQL TOP 500 프로파일링. LLM 호출 없음.
 # Read Excel.Table -> DB Profiler.Source Table -> Saved Profile 실행.
-# 원본 10개 컬럼 보존, Profile 시트 1 및 Values 시트 2 저장.
+# 원본 및 전체 그룹을 profiles.jsonl에 컬럼별 즉시 저장. Excel은 별도 변환.
+# Resume Directory: 이전 실행 폴더 절대경로. 같은 입력/DB/표본 크기만 재개.
+# 기존 작업이 종료된 것을 확인하고 재개. 동일 폴더 동시 실행 금지.
 # 승인된 단일 DB의 입력만 사용. 시스템명은 스키마로 자동 간주하지 않음.
 # 스키마 미지정 시 유일한 물리 테이블/컬럼만 허용. 읽기 전용 계정 필수.
 # TOP 표본은 전체 분포를 보장하지 않음. 전체 그룹은 Values에 보존.
 import json
+import os
+import hashlib
 import re
 import time
 from pathlib import Path
@@ -24,30 +28,46 @@ def ident(x):
         raise ValueError("Unsupported identifier")
     return "[" + x + "]"
 
-def write_safe(frame, ws):
-    def append(values):
-        ws.append(values)
-        for cell in ws[ws.max_row]:
-            if cell.data_type == "f":
-                cell.data_type = "s"
-    append([str(c) for c in frame.columns])
-    for row in frame.itertuples(index=False, name=None):
-        vals = []
-        for v in row:
-            if v is None or pd.isna(v):
-                v = None
-            elif not isinstance(v, (str, int, float, bool)):
-                v = str(v)
-            if isinstance(v, str) and len(v) > 32767:
-                raise ValueError("Excel cell limit exceeded")
-            vals.append(v)
-        append(vals)
-    ws.freeze_panes = "A2"
-    ws.auto_filter.ref = ws.dimensions
+def encoded(obj):
+    return json.dumps(obj,ensure_ascii=False,default=str,allow_nan=False,separators=(",",":"))
+
+def atomic_json(path,obj):
+    temp=path.with_name(path.name+".tmp")
+    with temp.open("w",encoding="utf-8") as f:
+        f.write(encoded(obj))
+        f.flush()
+        os.fsync(f.fileno())
+    temp.replace(path)
+
+def scan_checkpoint(path, source):
+    done=success=0
+    with path.open("a+b") as f:
+        f.seek(0)
+        while True:
+            offset=f.tell()
+            line=f.readline()
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                f.truncate(offset)
+                f.flush()
+                os.fsync(f.fileno())
+                break
+            obj=json.loads(line)
+            if done>=len(source) or obj["ordinal"]!=done+1:
+                raise ValueError("Checkpoint ordinal mismatch")
+            p=obj["profile"]
+            if any(str(p[k])!=str(source[done][k]) for k in ("No","시스템","테이블","컬럼")):
+                raise ValueError("Checkpoint key mismatch")
+            if p["DB 조회 상태"] not in ("SUCCESS","FAILED"):
+                raise ValueError("Invalid checkpoint status")
+            done+=1
+            success+=p["DB 조회 상태"]=="SUCCESS"
+    return done,success
 
 class DBProfiler(Component):
     display_name = "DB Profiler"
-    description = "Profile all candidate columns and save reusable workbook"
+    description = "Profile all candidates with durable JSONL checkpoints; convert Excel separately"
     name = "DBProfiler"
     inputs = [
         DataFrameInput(name="source_table", display_name="Source Table", required=True),
@@ -55,12 +75,12 @@ class DBProfiler(Component):
         IntInput(name="sample_size", display_name="Sample Size", value=500),
         IntInput(name="timeout_seconds", display_name="Query Timeout Seconds", value=30),
         StrInput(name="output_directory", display_name="Output Directory", value="./db_profile_results"),
+        StrInput(name="resume_directory", display_name="Resume Directory", value="", required=False),
     ]
     outputs = [Output(name="saved_profile", display_name="Saved Profile", method="run")]
 
     def run(self) -> DataFrame:
         import pyodbc
-        from openpyxl import Workbook
         df = pd.DataFrame(self.source_table).copy()
         required = ["No","시스템","테이블","컬럼","표준 한글 컬럼명","데이터값","고유값 개수","공통코드 여부","코드그룹","표준화 비고 (V4.5)"]
         for name in required:
@@ -85,8 +105,25 @@ class DBProfiler(Component):
         n, timeout = int(self.sample_size), int(self.timeout_seconds)
         if not 1<=n<=500 or not 1<=timeout<=120:
             raise ValueError("Invalid sample size or timeout")
-        folder = Path(self.output_directory).expanduser().resolve() / (datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid4().hex[:8])
-        folder.mkdir(parents=True)
+        source=df.to_dict("records")
+        omitted=excluded.to_dict("records")
+        fingerprint=hashlib.sha256(encoded({"source":source,"excluded":omitted,"sample_size":n}).encode("utf-8")).hexdigest()
+        resume=str(self.resume_directory or "").strip()
+        if resume:
+            folder=Path(resume).expanduser().resolve()
+            manifest=json.loads((folder/"manifest.json").read_text(encoding="utf-8"))
+            if manifest.get("version")!=1 or manifest.get("fingerprint")!=fingerprint or manifest.get("candidate_count")!=len(source):
+                raise ValueError("Resume input/sample mismatch; use original input or new run")
+            if not (folder/"profiles.jsonl").is_file() or not (folder/"excluded.json").is_file():
+                raise ValueError("Resume checkpoint files missing")
+        else:
+            folder=Path(self.output_directory).expanduser().resolve()/(datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid4().hex[:8])
+            folder.mkdir(parents=True)
+            manifest={"version":1,"fingerprint":fingerprint,"candidate_count":len(source),"excluded_count":len(omitted),"source_headers":required,"sample_size":n,"db_identity":None}
+            atomic_json(folder/"excluded.json",omitted)
+            atomic_json(folder/"manifest.json",manifest)
+            (folder/"profiles.jsonl").touch(exist_ok=False)
+        checkpoint=folder/"profiles.jsonl"
         started = time.monotonic()
         def log(s):
             with (folder/"progress.log").open("a",encoding="utf-8") as f:
@@ -99,10 +136,20 @@ class DBProfiler(Component):
             secret=secret.get_secret_value()
         conn=None
         cursor=None
-        profiles=[]
-        values=[]
-        log(f"START {len(df)} candidates; excluded blank source keys={len(excluded)}")
+        # Exclusive marker: never resume a folder while another worker is active.
+        lock=folder/"active.lock"
         try:
+            fd=os.open(str(lock),os.O_CREAT|os.O_EXCL|os.O_WRONLY)
+            os.close(fd)
+        except FileExistsError:
+            raise RuntimeError("Active lock exists. Verify previous worker stopped before removing active.lock.") from None
+        try:
+            done,success=scan_checkpoint(checkpoint,source)
+            log(f"START {len(source)} candidates; resume={done}; excluded={len(omitted)}")
+            if done==len(source):
+                log("END checkpoint already complete; no DB connection")
+                self.status=str(folder)
+                return DataFrame([{"실행폴더":str(folder),"전체":done,"성공":success,"실패":done-success,"식별키 공란 제외":len(omitted),"로그":str(folder/"progress.log")}])
             try:
                 if secret.strip().lower().startswith("mssql+pyodbc://"):
                     from sqlalchemy import create_engine
@@ -117,11 +164,18 @@ class DBProfiler(Component):
                     conn=pyodbc.connect(secret,timeout=timeout,autocommit=True)
                 conn.timeout=timeout
                 cursor=conn.cursor()
+                identity=cursor.execute("SELECT CAST(SERVERPROPERTY(\'ServerName\') AS nvarchar(128)), DB_NAME()").fetchone()
+                db_identity=hashlib.sha256(encoded(list(identity)).encode("utf-8")).hexdigest()
+                if manifest["db_identity"] is not None and manifest["db_identity"]!=db_identity:
+                    raise ValueError("Resume DB target mismatch")
+                manifest["db_identity"]=db_identity
+                atomic_json(folder/"manifest.json",manifest)
             except Exception as e:
                 log("CONNECTION FAILED "+err(e))
                 raise RuntimeError("DB connection failed: "+err(e)) from None
             log("CONNECTION OK")
-            for i,row in enumerate(df.to_dict("records"),1):
+            for i,row in enumerate(source[done:],done+1):
+                values=[]
                 start=time.monotonic()
                 p={**row, "DB 조회 상태":"FAILED","DB 데이터 타입":"","DB 표본 행수":"","DB 고유값 개수":"","DB NULL 개수":"","DB NULL 비율":"","DB 고유값 비율":"","DB 상위값 JSON":"","DB 생략 고유값 개수":"","DB 조회 오류":"","DB 조회 시간(ms)":""}
                 try:
@@ -161,9 +215,17 @@ class DBProfiler(Component):
                     if nulls:
                         values.append({"No":row["No"],"데이터값":"","빈도":nulls,"SQL NULL":"Y"})
                 except Exception as e:
+                    p["DB 조회 상태"]="FAILED"
                     p["DB 조회 오류"]=err(e)
+                    values=[]
                 p["DB 조회 시간(ms)"]=round((time.monotonic()-start)*1000,3)
-                profiles.append(p)
+                payload=encoded({"ordinal":i,"profile":p,"values":values})+"\n"
+                with checkpoint.open("ab") as fp:
+                    fp.write(payload.encode("utf-8"))
+                    fp.flush()
+                    os.fsync(fp.fileno())
+                done=i
+                success+=p["DB 조회 상태"]=="SUCCESS"
                 log(f"candidate {i}/{len(df)} {p['DB 조회 상태']} {p['DB 조회 시간(ms)']}ms {p['DB 조회 오류']}")
         finally:
             if cursor is not None:
@@ -172,15 +234,7 @@ class DBProfiler(Component):
             if conn is not None:
                 try: conn.close()
                 except Exception: pass
-        wb=Workbook()
-        wb.active.title="Profile"
-        write_safe(pd.DataFrame(profiles),wb.active)
-        write_safe(pd.DataFrame(values,columns=["No","데이터값","빈도","SQL NULL"]),wb.create_sheet("Values"))
-        write_safe(excluded,wb.create_sheet("Excluded"))
-        path=folder/"db_profiled.xlsx"
-        temp=folder/"db_profiled.tmp.xlsx"
-        wb.save(temp); temp.replace(path)
-        success=sum(p["DB 조회 상태"]=="SUCCESS" for p in profiles)
-        log(f"END success={success} failed={len(profiles)-success}")
-        self.status=str(path)
-        return DataFrame([{"파일":str(path),"전체":len(profiles),"성공":success,"실패":len(profiles)-success,"식별키 공란 제외":len(excluded),"로그":str(folder/"progress.log")}])
+            lock.unlink(missing_ok=True)
+        log(f"END checkpoint complete success={success} failed={done-success}")
+        self.status=str(folder)
+        return DataFrame([{"실행폴더":str(folder),"전체":done,"성공":success,"실패":done-success,"식별키 공란 제외":len(omitted),"로그":str(folder/"progress.log")}])
