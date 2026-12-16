@@ -1,6 +1,6 @@
 # 2026-12-16: 전체 후보 MSSQL TOP 500 프로파일링. LLM 호출 없음.
 # Read Excel.Table -> DB Profiler.Source Table -> Saved Profile 실행.
-# 원본 및 전체 그룹을 profiles.jsonl에 컬럼별 flush, 50개마다 fsync. Excel은 별도 변환.
+# 원본 및 전체 그룹을 profiles.jsonl에 컬럼별 flush, 100개마다 fsync. Excel은 별도 변환.
 # 2026-12-16 성능 개선: 파일 핸들 재사용, 로그 핸들 재사용, 종료 시 fsync.
 # 프로세스 중단 시 flush된 데이터 재개 가능. OS/전원 장애 시 마지막 동기화 이후 데이터 유실 가능.
 # Resume Directory: 이전 실행 폴더 절대경로. 같은 입력/DB/표본 크기만 재개.
@@ -155,7 +155,7 @@ class DBProfiler(Component):
         try:
             done,success=scan_checkpoint(checkpoint,source)
             log_fp=(folder/"progress.log").open("a",encoding="utf-8")
-            log(f"START {len(source)} candidates; resume={done}; excluded={len(omitted)}; fsync_every=50")
+            log(f"START {len(source)} candidates; resume={done}; excluded={len(omitted)}; fsync_every=100")
             if done==len(source):
                 log("END checkpoint already complete; no DB connection")
                 self.status=str(folder)
@@ -235,7 +235,7 @@ class DBProfiler(Component):
                 checkpoint_fp.write(payload.encode("utf-8"))
                 checkpoint_fp.flush()
                 pending_sync+=1
-                if pending_sync>=50:
+                if pending_sync>=100:
                     sync_start=time.monotonic()
                     os.fsync(checkpoint_fp.fileno())
                     pending_sync=0
