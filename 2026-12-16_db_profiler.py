@@ -69,10 +69,17 @@ class DBProfiler(Component):
                 raise ValueError("Required header: "+name)
             df.rename(columns={hits[0]:name}, inplace=True)
         df = df[required].fillna("")
-        if df.empty or df["No"].astype(str).str.strip().eq("").any() or df["No"].astype(str).str.strip().duplicated().any():
-            raise ValueError("Empty input or blank/duplicate No")
-        if df[["시스템","테이블","컬럼"]].apply(lambda c:c.astype(str).str.strip().eq("")).any().any():
-            raise ValueError("Blank source key")
+        # 식별키 공란 행은 조회하지 않고 별도 시트에 보존한다.
+        blank_mask = df[["시스템","테이블","컬럼"]].apply(
+            lambda c:c.astype(str).str.strip().eq("")
+        ).any(axis=1)
+        excluded = df.loc[blank_mask].copy()
+        excluded["제외 사유"] = "시스템/테이블/컬럼 식별키 공란"
+        df = df.loc[~blank_mask].copy()
+        if df.empty:
+            raise ValueError(f"No valid candidates: {len(excluded)} blank source keys")
+        if df["No"].astype(str).str.strip().eq("").any() or df["No"].astype(str).str.strip().duplicated().any():
+            raise ValueError("Blank/duplicate No among valid source keys")
         if df[["시스템","테이블","컬럼"]].apply(lambda c:c.astype(str).str.strip()).duplicated().any():
             raise ValueError("Duplicate source key")
         n, timeout = int(self.sample_size), int(self.timeout_seconds)
@@ -94,7 +101,7 @@ class DBProfiler(Component):
         cursor=None
         profiles=[]
         values=[]
-        log(f"START {len(df)} candidates")
+        log(f"START {len(df)} candidates; excluded blank source keys={len(excluded)}")
         try:
             try:
                 if secret.strip().lower().startswith("mssql+pyodbc://"):
@@ -169,10 +176,11 @@ class DBProfiler(Component):
         wb.active.title="Profile"
         write_safe(pd.DataFrame(profiles),wb.active)
         write_safe(pd.DataFrame(values,columns=["No","데이터값","빈도","SQL NULL"]),wb.create_sheet("Values"))
+        write_safe(excluded,wb.create_sheet("Excluded"))
         path=folder/"db_profiled.xlsx"
         temp=folder/"db_profiled.tmp.xlsx"
         wb.save(temp); temp.replace(path)
         success=sum(p["DB 조회 상태"]=="SUCCESS" for p in profiles)
         log(f"END success={success} failed={len(profiles)-success}")
         self.status=str(path)
-        return DataFrame([{"파일":str(path),"전체":len(profiles),"성공":success,"실패":len(profiles)-success,"로그":str(folder/"progress.log")}])
+        return DataFrame([{"파일":str(path),"전체":len(profiles),"성공":success,"실패":len(profiles)-success,"식별키 공란 제외":len(excluded),"로그":str(folder/"progress.log")}])
