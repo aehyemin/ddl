@@ -102,7 +102,11 @@ class DBRetryProfiler(Component):
         if len(original)!=manifest["candidate_count"] or len(excluded)!=manifest["excluded_count"]:
             raise ValueError("Source count mismatch")
         source=[source_fields(obj,headers) for obj in original]
-        if digest({"source":source,"excluded":excluded,"sample_size":n})!=manifest["fingerprint"]:
+        # Recovery serializes JSON with sorted keys. Restore original header order
+        # for excluded rows too, including the original appended exclusion reason.
+        excluded_headers=[*headers,"제외 사유"]
+        excluded_for_hash=[{k:row[k] for k in excluded_headers} for row in excluded]
+        if digest({"source":source,"excluded":excluded_for_hash,"sample_size":n})!=manifest["fingerprint"]:
             raise ValueError("Source fingerprint mismatch")
         for i,obj in enumerate(original,1):
             if obj["ordinal"]!=i or obj["profile"]["DB 조회 상태"] not in ("SUCCESS","FAILED"):
