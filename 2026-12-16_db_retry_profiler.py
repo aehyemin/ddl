@@ -2,10 +2,11 @@
 # Langflow 단독 컴포넌트. Profile Directory에 recovered 폴더 지정.
 # 기존 SUCCESS 및 원본 파일 보존. 동일 DB 및 기존 표본 크기 검증.
 # VIEW 포함 (읽기 승인된 범위만). 시스템=스키마, 테이블=테이블, 컬럼=컬럼으로 정확히 매핑.
+# ERP 시스템은 SAP 스키마로 매핑. 원본 시스템명 ERP 유지.
 # 다른 스키마로 fallback하지 않음. 기존 성공 결과의 스키마는 재검증하지 않음.
 # retry 작업 폴더 고정, OS 파일 잠금으로 동시 실행 방지.
 # retry.lock 삭제 금지. 타임아웃 후 worker 종료 시 동일 버튼으로 재개.
-# 결과: recovered 폴더 하위 retry_v2/result, 기존 Excel 변환기 사용.
+# 결과: recovered 폴더 하위 retry_v3_sap/result, 기존 Excel 변환기 사용.
 # 고객사 환경 내부에서만 실행. 로그에 데이터값/식별자/접속정보 미출력.
 import json
 import hashlib
@@ -114,7 +115,7 @@ class DBRetryProfiler(Component):
                 raise ValueError("Source checkpoint invalid")
         failed=[obj for obj in original if obj["profile"]["DB 조회 상태"]=="FAILED"]
         source_digest=digest({"manifest":manifest,"excluded":excluded,"records":original})
-        work=src/"retry_v2"
+        work=src/"retry_v3_sap"
         work.mkdir(exist_ok=True)
         with worker_lock(work/"retry.lock"):
             return self._retry(pyodbc,work,manifest,excluded,original,failed,headers,n,timeout,source_digest)
@@ -152,7 +153,7 @@ class DBRetryProfiler(Component):
                 if obj["profile"]["DB 조회 상태"] not in ("SUCCESS","FAILED"):
                     raise ValueError("Retry status mismatch")
                 done.append(obj)
-        log(f"START retry={len(failed)} resume={len(done)} sample={n} schema=system")
+        log(f"START retry={len(failed)} resume={len(done)} sample={n} schema=system ERP->SAP")
         secret=self.connection_string
         if hasattr(secret,"get_secret_value"):
             secret=secret.get_secret_value()
@@ -198,7 +199,8 @@ class DBRetryProfiler(Component):
                                 col=str(row["컬럼"]).strip()
                                 if len(parts) not in (1,2) or not all(x.strip() for x in parts) or not col:
                                     raise RetryReason("INVALID_IDENTIFIER")
-                                schema_name=str(row["시스템"]).strip()
+                                system_name=str(row["시스템"]).strip()
+                                schema_name={"ERP":"SAP"}.get(system_name.upper(),system_name)
                                 if not schema_name:
                                     raise RetryReason("INVALID_IDENTIFIER")
                                 if len(parts)==2 and parts[0].strip().casefold()!=schema_name.casefold():
