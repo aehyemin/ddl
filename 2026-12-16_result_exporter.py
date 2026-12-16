@@ -1,5 +1,6 @@
 # 2026-12-16: Batch Result Merger.Table -> Result Exporter.Source Table.
 # Saved Results 실행 시 final_result, hold_result, error_result 및 로그 저장.
+# write_only 스트리밍 저장으로 대량 행 처리. 기존 출력 구조 유지.
 # 기존 Trial Splitter는 final_result.xlsx 입력. 원본 판정은 db_profiled.xlsx에 보존.
 import time
 from pathlib import Path
@@ -37,22 +38,29 @@ class ResultExporter(Component):
         folder=Path(self.output_directory).expanduser().resolve()/(datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid4().hex[:8])
         folder.mkdir(parents=True)
         def save_book(frame,name):
-            wb=Workbook()
-            ws=wb.active
+            wb=Workbook(write_only=True)
+            ws=wb.create_sheet("Sheet")
+            ws.freeze_panes="A2"
+            from openpyxl.cell import WriteOnlyCell
+            from openpyxl.utils import get_column_letter
             def append(row):
-                ws.append(row)
-                for c in ws[ws.max_row]:
-                    if c.data_type=="f": c.data_type="s"
+                cells=[]
+                for v in row:
+                    if not isinstance(v,(str,int,float,bool)):
+                        v=str(v)
+                    if isinstance(v,str):
+                        if len(v)>32767:
+                            raise ValueError("Excel cell limit exceeded")
+                        c=WriteOnlyCell(ws,value=v)
+                        c.data_type="s"
+                        cells.append(c)
+                    else:
+                        cells.append(v)
+                ws.append(cells)
             append([str(c) for c in frame.columns])
             for row in frame.itertuples(index=False,name=None):
-                vals=[]
-                for v in row:
-                    if not isinstance(v,(str,int,float,bool)): v=str(v)
-                    if isinstance(v,str) and len(v)>32767: raise ValueError("Excel cell limit exceeded")
-                    vals.append(v)
-                append(vals)
-            ws.freeze_panes="A2"
-            ws.auto_filter.ref=ws.dimensions
+                append(row)
+            ws.auto_filter.ref=f"A1:{get_column_letter(len(frame.columns))}{len(frame)+1}"
             path=folder/name
             temp=folder/(path.stem+".tmp.xlsx")
             wb.save(temp)
