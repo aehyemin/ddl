@@ -1,6 +1,8 @@
 # 2026-12-16: 전체 후보 MSSQL TOP 500 프로파일링. LLM 호출 없음.
 # Read Excel.Table -> DB Profiler.Source Table -> Saved Profile 실행.
-# 원본 및 전체 그룹을 profiles.jsonl에 컬럼별 즉시 저장. Excel은 별도 변환.
+# 원본 및 전체 그룹을 profiles.jsonl에 컬럼별 flush, 50개마다 fsync. Excel은 별도 변환.
+# 2026-12-16 성능 개선: 파일 핸들 재사용, 로그 핸들 재사용, 종료 시 fsync.
+# 프로세스 중단 시 flush된 데이터 재개 가능. OS/전원 장애 시 마지막 동기화 이후 데이터 유실 가능.
 # Resume Directory: 이전 실행 폴더 절대경로. 같은 입력/DB/표본 크기만 재개.
 # 기존 작업이 종료된 것을 확인하고 재개. 동일 폴더 동시 실행 금지.
 # 승인된 단일 DB의 입력만 사용. 시스템명은 스키마로 자동 간주하지 않음.
@@ -125,9 +127,16 @@ class DBProfiler(Component):
             (folder/"profiles.jsonl").touch(exist_ok=False)
         checkpoint=folder/"profiles.jsonl"
         started = time.monotonic()
+        log_fp=None
+        checkpoint_fp=None
         def log(s):
-            with (folder/"progress.log").open("a",encoding="utf-8") as f:
-                f.write(f"+{time.monotonic()-started:.3f}s {s}\n")
+            line=f"+{time.monotonic()-started:.3f}s {s}\n"
+            if log_fp is not None:
+                log_fp.write(line)
+                log_fp.flush()
+            else:
+                with (folder/"progress.log").open("a",encoding="utf-8") as f:
+                    f.write(line)
         def err(e):
             state = str(e.args[0]) if isinstance(e,pyodbc.Error) and e.args else ""
             return type(e).__name__ + (" SQLSTATE="+state if re.fullmatch(r"[A-Z0-9]{5}",state) else "")
@@ -145,7 +154,8 @@ class DBProfiler(Component):
             raise RuntimeError("Active lock exists. Verify previous worker stopped before removing active.lock.") from None
         try:
             done,success=scan_checkpoint(checkpoint,source)
-            log(f"START {len(source)} candidates; resume={done}; excluded={len(omitted)}")
+            log_fp=(folder/"progress.log").open("a",encoding="utf-8")
+            log(f"START {len(source)} candidates; resume={done}; excluded={len(omitted)}; fsync_every=50")
             if done==len(source):
                 log("END checkpoint already complete; no DB connection")
                 self.status=str(folder)
@@ -174,6 +184,8 @@ class DBProfiler(Component):
                 log("CONNECTION FAILED "+err(e))
                 raise RuntimeError("DB connection failed: "+err(e)) from None
             log("CONNECTION OK")
+            checkpoint_fp=checkpoint.open("ab")
+            pending_sync=0
             for i,row in enumerate(source[done:],done+1):
                 values=[]
                 start=time.monotonic()
@@ -220,21 +232,40 @@ class DBProfiler(Component):
                     values=[]
                 p["DB 조회 시간(ms)"]=round((time.monotonic()-start)*1000,3)
                 payload=encoded({"ordinal":i,"profile":p,"values":values})+"\n"
-                with checkpoint.open("ab") as fp:
-                    fp.write(payload.encode("utf-8"))
-                    fp.flush()
-                    os.fsync(fp.fileno())
+                checkpoint_fp.write(payload.encode("utf-8"))
+                checkpoint_fp.flush()
+                pending_sync+=1
+                if pending_sync>=50:
+                    sync_start=time.monotonic()
+                    os.fsync(checkpoint_fp.fileno())
+                    pending_sync=0
+                    log(f"CHECKPOINT SYNC candidate={i} ms={(time.monotonic()-sync_start)*1000:.3f}")
                 done=i
                 success+=p["DB 조회 상태"]=="SUCCESS"
                 log(f"candidate {i}/{len(df)} {p['DB 조회 상태']} {p['DB 조회 시간(ms)']}ms {p['DB 조회 오류']}")
         finally:
-            if cursor is not None:
-                try: cursor.close()
-                except Exception: pass
-            if conn is not None:
-                try: conn.close()
-                except Exception: pass
-            lock.unlink(missing_ok=True)
+            try:
+                if checkpoint_fp is not None:
+                    try:
+                        checkpoint_fp.flush()
+                        os.fsync(checkpoint_fp.fileno())
+                    finally:
+                        checkpoint_fp.close()
+            finally:
+                try:
+                    if cursor is not None:
+                        try: cursor.close()
+                        except Exception: pass
+                    if conn is not None:
+                        try: conn.close()
+                        except Exception: pass
+                finally:
+                    try:
+                        if log_fp is not None:
+                            log_fp.close()
+                            log_fp=None
+                    finally:
+                        lock.unlink(missing_ok=True)
         log(f"END checkpoint complete success={success} failed={done-success}")
         self.status=str(folder)
         return DataFrame([{"실행폴더":str(folder),"전체":done,"성공":success,"실패":done-success,"식별키 공란 제외":len(omitted),"로그":str(folder/"progress.log")}])
