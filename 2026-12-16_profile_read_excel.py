@@ -76,6 +76,9 @@ class ProfileReadExcel(Component):
             if ids.eq("").any() or ids.duplicated().any():
                 raise ValueError("Profile contains blank or duplicate No")
             self.status = f"Profile: {len(df)} rows, {len(df.columns)} columns"
-            return DataFrame(df)
+            # Use JSON-compatible native records; avoid mixed pandas object conversion.
+            import json
+            records = json.loads(df.to_json(orient="records", force_ascii=False, date_format="iso"))
+            return DataFrame(records)
         finally:
             wb.close()
