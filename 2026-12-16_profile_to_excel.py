@@ -1,0 +1,134 @@
+# 2026-12-16: DB Profiler JSONL 체크포인트 -> db_profiled.xlsx.
+# 사용: python 2026-12-16_profile_to_excel.py "실행폴더"
+# 필요: openpyxl. DB/LLM 연결 없음. 조회가 완료된 폴더만 변환.
+# Profile 1번, Values 2번, Excluded 보존. Values 행 한도 자동 분할.
+# 결과는 폐쇄망의 승인된 경로에만 보관. 입력 및 기존 출력 덮어쓰기 금지.
+import argparse
+import json
+import os
+import time
+from pathlib import Path
+from uuid import uuid4
+from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
+
+LIMIT = 1048575
+VALUE_HEADERS = ["No", "데이터값", "빈도", "SQL NULL"]
+
+def append_safe(ws, values):
+    cells = []
+    for v in values:
+        if isinstance(v, str):
+            if len(v) > 32767:
+                raise ValueError("Excel cell length exceeded")
+            c = WriteOnlyCell(ws, value=v)
+            c.data_type = "s"
+            cells.append(c)
+        else:
+            cells.append(v)
+    ws.append(cells)
+
+def records(path):
+    with path.open("rb") as f:
+        for i, line in enumerate(f, 1):
+            if not line.endswith(b"\n"):
+                raise ValueError("Incomplete checkpoint line; resume Flow 1 first")
+            obj = json.loads(line)
+            if obj["ordinal"] != i:
+                raise ValueError("Invalid checkpoint ordinal")
+            yield obj
+
+def convert(folder, output):
+    manifest = json.loads((folder/"manifest.json").read_text(encoding="utf-8"))
+    expected = int(manifest["candidate_count"])
+    if expected < 1:
+        raise ValueError("No candidates")
+    if output.exists():
+        raise FileExistsError("Output exists; use --output with a new name")
+    if output.resolve() in {(folder/x).resolve() for x in ("profiles.jsonl","manifest.json","excluded.json","progress.log")}:
+        raise ValueError("Output must not replace checkpoint files")
+    # 먼저 완료 상태 확인. 부분 조회 결과로 최종 엑셀 생성 금지.
+    count = 0
+    for obj in records(folder/"profiles.jsonl"):
+        count += 1
+    if count != expected:
+        raise ValueError(f"Checkpoint incomplete: {count}/{expected}. Resume Flow 1.")
+    excluded = json.loads((folder/"excluded.json").read_text(encoding="utf-8"))
+    if len(excluded) != manifest["excluded_count"]:
+        raise ValueError("Excluded count mismatch")
+    started = time.monotonic()
+    wb = Workbook(write_only=True)
+    pws = wb.create_sheet("Profile")
+    vws = wb.create_sheet("Values")
+    pws.freeze_panes = "A2"
+    vws.freeze_panes = "A2"
+    append_safe(vws, VALUE_HEADERS)
+    vcount = 0
+    sheet_rows = 0
+    sheet_index = 1
+    pheaders = None
+    success = 0
+    for i, obj in enumerate(records(folder/"profiles.jsonl"), 1):
+        p = obj["profile"]
+        if pheaders is None:
+            pheaders = list(p)
+            append_safe(pws,pheaders)
+        if set(p) != set(pheaders):
+            raise ValueError("Profile header mismatch")
+        append_safe(pws,[p[h] for h in pheaders])
+        groups = obj["values"]
+        if p["DB 조회 상태"] == "SUCCESS":
+            success += 1
+            nonnull = sum(v["SQL NULL"]=="N" for v in groups)
+            total = sum(int(v["빈도"]) for v in groups)
+            if nonnull != p["DB 고유값 개수"] or total != p["DB 표본 행수"]:
+                raise ValueError("Checkpoint value count mismatch")
+        elif groups:
+            raise ValueError("Failed profile unexpectedly contains values")
+        for v in groups:
+            if str(v["No"]) != str(p["No"]):
+                raise ValueError("Checkpoint No mismatch")
+            if sheet_rows >= LIMIT:
+                vws.auto_filter.ref = f"A1:D{sheet_rows+1}"
+                sheet_index += 1
+                vws = wb.create_sheet(f"Values_{sheet_index}")
+                vws.freeze_panes = "A2"
+                append_safe(vws,VALUE_HEADERS)
+                sheet_rows = 0
+            append_safe(vws,[v[h] for h in VALUE_HEADERS])
+            sheet_rows += 1
+            vcount += 1
+        if i % 200 == 0 or i == expected:
+            print(f"Excel rows: candidates {i}/{expected}, values {vcount}, {time.monotonic()-started:.1f}s",flush=True)
+    pws.auto_filter.ref = f"A1:{__import__('openpyxl').utils.get_column_letter(len(pheaders))}{expected+1}"
+    vws.auto_filter.ref = f"A1:D{sheet_rows+1}"
+    ews = wb.create_sheet("Excluded")
+    eheaders = manifest["source_headers"] + ["제외 사유"]
+    ews.freeze_panes = "A2"
+    append_safe(ews,eheaders)
+    for r in excluded:
+        append_safe(ews,[r.get(h,"") for h in eheaders])
+    output.parent.mkdir(parents=True,exist_ok=True)
+    temp=output.with_name(output.stem+"_"+uuid4().hex[:8]+".tmp.xlsx")
+    try:
+        print("Saving workbook...",flush=True)
+        wb.save(temp)
+        # Windows rename은 기존 파일을 덮어쓰지 않는다. 다른 환경도 사전 확인.
+        if output.exists():
+            raise FileExistsError("Output already exists")
+        temp.rename(output)
+    finally:
+        if temp.exists():
+            temp.unlink()
+    print(f"Saved: {output} / success={success} failed={expected-success} values={vcount} / {time.monotonic()-started:.1f}s",flush=True)
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("run_folder",type=Path)
+    parser.add_argument("--output",type=Path)
+    args=parser.parse_args()
+    folder=args.run_folder.resolve()
+    convert(folder,args.output.resolve() if args.output else folder/"db_profiled.xlsx")
+
+if __name__=="__main__":
+    main()
