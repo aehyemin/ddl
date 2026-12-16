@@ -15,7 +15,7 @@ import json
 import re
 import pandas as pd
 from lfx.custom import Component
-from lfx.io import DataFrameInput, StrInput, IntInput, Output
+from lfx.io import DataFrameInput, HandleInput, StrInput, IntInput, Output
 from lfx.schema import DataFrame
 
 def norm(s):
@@ -146,7 +146,7 @@ class BatchResultMerger(Component):
     inputs = [
         DataFrameInput(name="source_table", display_name="Source Table", required=True),
         DataFrameInput(name="batch_plan", display_name="Batch Plan", required=True),
-        DataFrameInput(name="batch_results", display_name="Batch Results", required=True),
+        HandleInput(name="batch_results", display_name="Batch Results", input_types=["DataFrame", "Table"], required=True),
         StrInput(name="response_column", display_name="Response Column", value="model_response"),
         StrInput(name="input_column", display_name="Input Column", value="text_input"),
         StrInput(name="index_column", display_name="Index Column", value="batch_index"),
