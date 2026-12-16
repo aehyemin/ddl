@@ -1,10 +1,11 @@
 # 2026-12-16: 복구 완료 JSONL의 FAILED만 MSSQL 진단 및 재조회.
 # Langflow 단독 컴포넌트. Profile Directory에 recovered 폴더 지정.
 # 기존 SUCCESS 및 원본 파일 보존. 동일 DB 및 기존 표본 크기 검증.
-# VIEW 포함 (읽기 승인된 범위만), 스키마 모호하면 조회하지 않음.
+# VIEW 포함 (읽기 승인된 범위만). 시스템=스키마, 테이블=테이블, 컬럼=컬럼으로 정확히 매핑.
+# 다른 스키마로 fallback하지 않음. 기존 성공 결과의 스키마는 재검증하지 않음.
 # retry 작업 폴더 고정, OS 파일 잠금으로 동시 실행 방지.
 # retry.lock 삭제 금지. 타임아웃 후 worker 종료 시 동일 버튼으로 재개.
-# 결과: recovered 폴더 하위 retry_v1/result, 기존 Excel 변환기 사용.
+# 결과: recovered 폴더 하위 retry_v2/result, 기존 Excel 변환기 사용.
 # 고객사 환경 내부에서만 실행. 로그에 데이터값/식별자/접속정보 미출력.
 import json
 import hashlib
@@ -113,7 +114,7 @@ class DBRetryProfiler(Component):
                 raise ValueError("Source checkpoint invalid")
         failed=[obj for obj in original if obj["profile"]["DB 조회 상태"]=="FAILED"]
         source_digest=digest({"manifest":manifest,"excluded":excluded,"records":original})
-        work=src/"retry_v1"
+        work=src/"retry_v2"
         work.mkdir(exist_ok=True)
         with worker_lock(work/"retry.lock"):
             return self._retry(pyodbc,work,manifest,excluded,original,failed,headers,n,timeout,source_digest)
@@ -151,7 +152,7 @@ class DBRetryProfiler(Component):
                 if obj["profile"]["DB 조회 상태"] not in ("SUCCESS","FAILED"):
                     raise ValueError("Retry status mismatch")
                 done.append(obj)
-        log(f"START retry={len(failed)} resume={len(done)} sample={n}")
+        log(f"START retry={len(failed)} resume={len(done)} sample={n} schema=system")
         secret=self.connection_string
         if hasattr(secret,"get_secret_value"):
             secret=secret.get_secret_value()
@@ -197,13 +198,16 @@ class DBRetryProfiler(Component):
                                 col=str(row["컬럼"]).strip()
                                 if len(parts) not in (1,2) or not all(x.strip() for x in parts) or not col:
                                     raise RetryReason("INVALID_IDENTIFIER")
+                                schema_name=str(row["시스템"]).strip()
+                                if not schema_name:
+                                    raise RetryReason("INVALID_IDENTIFIER")
+                                if len(parts)==2 and parts[0].strip().casefold()!=schema_name.casefold():
+                                    raise RetryReason("SOURCE_SCHEMA_CONFLICT")
                                 tbl=parts[-1].strip()
                                 sql=("SELECT s.name,o.name,o.type FROM sys.objects o JOIN sys.schemas s ON s.schema_id=o.schema_id "
                                      "WHERE o.type IN ('U','V') AND o.name=?")
-                                params=[tbl]
-                                if len(parts)==2:
-                                    sql+=" AND s.name=?"
-                                    params.append(parts[0].strip())
+                                sql+=" AND s.name=?"
+                                params=[tbl,schema_name]
                                 tables=cursor.execute(sql,*params).fetchall()
                                 if not tables:
                                     raise RetryReason("TABLE_NOT_FOUND_OR_NOT_VISIBLE")
@@ -212,15 +216,13 @@ class DBRetryProfiler(Component):
                                      "JOIN sys.columns c ON c.object_id=o.object_id "
                                      "JOIN sys.types t ON t.user_type_id=c.user_type_id "
                                      "WHERE o.type IN ('U','V') AND o.name=? AND c.name=?")
-                                params=[tbl,col]
-                                if len(parts)==2:
-                                    sql+=" AND s.name=?"
-                                    params.append(parts[0].strip())
+                                sql+=" AND s.name=?"
+                                params=[tbl,col,schema_name]
                                 hits=cursor.execute(sql,*params).fetchall()
                                 if not hits:
                                     raise RetryReason("COLUMN_NOT_FOUND_OR_NOT_VISIBLE")
                                 if len(hits)!=1:
-                                    raise RetryReason("AMBIGUOUS_SCHEMA")
+                                    raise RetryReason("AMBIGUOUS_METADATA")
                                 schema,tbl,col=map(ident,hits[0][:3])
                                 p["DB 데이터 타입"]=str(hits[0][3])
                                 object_type=str(hits[0][4])
