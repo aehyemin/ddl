@@ -5,16 +5,50 @@
 # Column Name=data, Instruction=2026-12-16 공통코드 판별 지침 전체.
 # 기존 Merger용 model_response, batch_index 및 원본 data/trial/batch/row_count 유지.
 # Concurrency 기본 2. 모델 클라이언트의 동시 호출 호환성 문제 발생 시 1로 변경.
-# 오류 배치도 보존하고 Merger에서 검증오류로 처리. 자동 재시도/중간 저장 없음.
+# 오류 배치도 보존하고 Merger에서 검증오류로 처리. 자동 재시도 없음. 배치별 체크포인트 및 자동 재개 지원.
+# 동일 입력/프롬프트/Model Tag/모델 설정은 같은 폴더 사용. 모델 변경 시 Model Tag 변경.
+# runner.lock 삭제 금지. 승인된 내부 경로에 모델 응답 저장.
 # 승인된 내부 모델만 사용. 데이터/프롬프트/연결정보를 로그에 기록하지 않음.
 import json
 import time
+import os
+import hashlib
+from pathlib import Path
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
 import pandas as pd
 from lfx.custom import Component
 from lfx.io import DataFrameInput, HandleInput, StrInput, MultilineInput, IntInput, Output
 from lfx.schema import DataFrame
+
+@contextmanager
+def worker_lock(path):
+    # Permanent file: do not delete, rename or replace while any worker may exist.
+    with path.open("a+b") as f:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            try:
+                msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
+            except OSError:
+                raise RuntimeError("Runner lock unavailable; worker may be active; do not delete runner.lock") from None
+            try:
+                yield
+            finally:
+                f.seek(0)
+                msvcrt.locking(f.fileno(),msvcrt.LK_UNLCK,1)
+        else:
+            import fcntl
+            try:
+                fcntl.flock(f.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except OSError:
+                raise RuntimeError("Runner lock unavailable; worker may be active; do not delete runner.lock") from None
+            try:
+                yield
+            finally:
+                fcntl.flock(f.fileno(),fcntl.LOCK_UN)
+
 
 class CustomBatchRunner(Component):
     display_name = "Custom Batch Runner"
@@ -27,6 +61,8 @@ class CustomBatchRunner(Component):
         StrInput(name="column_name", display_name="Column Name", value="data"),
         MultilineInput(name="instruction", display_name="Instruction", required=True),
         IntInput(name="concurrency", display_name="Concurrency", value=2),
+        StrInput(name="checkpoint_directory", display_name="Checkpoint Directory", value="./judge_checkpoints"),
+        StrInput(name="model_tag", display_name="Model Tag", required=True),
     ]
     outputs = [
         Output(name="table", display_name="Table", method="run_batches"),
@@ -49,6 +85,17 @@ class CustomBatchRunner(Component):
         rows = df.to_dict("records")
         model = self.model
         started = time.monotonic()
+        tag = str(self.model_tag or '').strip()
+        if not tag:
+            raise ValueError('Model Tag is required; identify model and settings')
+        # Avoid serializing credentials or client objects; tag must identify deployment/settings.
+        identity = {'version': 1, 'rows': rows, 'instruction': instruction, 'column': self.column_name, 'model_tag': tag}
+        fingerprint = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True, allow_nan=False, default=str).encode('utf-8')).hexdigest()
+        root = Path(str(self.checkpoint_directory).strip().strip(chr(34))).expanduser().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        folder = root / fingerprint
+        folder.mkdir(exist_ok=True)
+        self.log('Checkpoint folder: ' + str(folder))
 
         def call(i, row):
             t = time.monotonic()
@@ -82,22 +129,58 @@ class CustomBatchRunner(Component):
             result["runner_ms"] = round((time.monotonic()-t)*1000,3)
             return result
 
+        with worker_lock(folder / "runner.lock"):
+            return self._run_checkpoint(folder, rows, workers, call, started)
+
+    def _run_checkpoint(self, folder, rows, workers, call, started):
         ordered = [None] * len(rows)
-        done = failed = 0
-        self.log(f"START batches={len(rows)} concurrency={workers}")
-        # 완료 순서와 상관없이 batch_index는 최초 입력 위치(0부터)를 유지.
-        with ThreadPoolExecutor(max_workers=min(workers,len(rows))) as pool:
-            futures = {
-                pool.submit(copy_context().run,call,i,row): i
-                for i,row in enumerate(rows)
-            }
-            for future in as_completed(futures):
-                i = futures[future]
-                item = future.result()
+        path = folder / "responses.jsonl"
+        with path.open("a+b") as fp:
+            fp.seek(0)
+            while True:
+                offset = fp.tell()
+                raw = fp.readline()
+                if not raw:
+                    break
+                if not raw.endswith(b"\n"):
+                    fp.truncate(offset)
+                    fp.flush()
+                    os.fsync(fp.fileno())
+                    break
+                item = json.loads(raw)
+                i = item["batch_index"]
+                if type(i) is not int or not 0 <= i < len(rows) or ordered[i] is not None:
+                    raise ValueError("Checkpoint index invalid or duplicate")
+                if any(item.get(k) != v for k,v in rows[i].items()):
+                    raise ValueError("Checkpoint input mismatch")
+                if not isinstance(item.get("model_response"),str) or not isinstance(item.get("runner_error"),str):
+                    raise ValueError("Checkpoint response invalid")
                 ordered[i] = item
-                done += 1
-                failed += bool(item["runner_error"])
-                self.log(f"batch {i+1}/{len(rows)} completed={done} ms={item['runner_ms']} status={'FAILED '+item['runner_error'] if item['runner_error'] else 'SUCCESS'}")
-        self.status = f"{done} batches / {failed} failed / {time.monotonic()-started:.1f}s"
-        self.log(self.status)
+            done = sum(x is not None for x in ordered)
+            failed = sum(bool(x["runner_error"]) for x in ordered if x is not None)
+            resumed = done
+            with (folder/"progress.log").open("a",encoding="utf-8") as lf:
+                def log(msg):
+                    lf.write(f"+{time.monotonic()-started:.1f}s {msg}\n")
+                    lf.flush()
+                    self.log(msg)
+                log(f"START batches={len(rows)} resume={done} concurrency={workers}")
+                remaining = [(i,row) for i,row in enumerate(rows) if ordered[i] is None]
+                if remaining:
+                    # Only the coordinator writes checkpoints; completion order can differ.
+                    with ThreadPoolExecutor(max_workers=min(workers,len(remaining))) as pool:
+                        futures = {pool.submit(copy_context().run,call,i,row): i for i,row in remaining}
+                        for future in as_completed(futures):
+                            i = futures[future]
+                            item = future.result()
+                            fp.write((json.dumps(item,ensure_ascii=False,allow_nan=False,default=str)+"\n").encode("utf-8"))
+                            fp.flush()
+                            os.fsync(fp.fileno())
+                            ordered[i] = item
+                            done += 1
+                            failed += bool(item["runner_error"])
+                            eta = (time.monotonic()-started)/(done-resumed)*(len(rows)-done)
+                            log(f"batch {i+1}/{len(rows)} completed={done} failed={failed} ms={item['runner_ms']} eta_s={eta:.0f} status={'FAILED '+item['runner_error'] if item['runner_error'] else 'SUCCESS'}")
+                self.status = f"{done} batches / {failed} failed / {time.monotonic()-started:.1f}s"
+                log("END " + self.status)
         return DataFrame(ordered)
