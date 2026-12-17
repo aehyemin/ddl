@@ -1,6 +1,7 @@
 # 2026-12-17: 판별보고서와 공통코드 정의후보 파일 분리. 안정성기반 Y + DB SUCCESS 기준.
 # 실행: python 2026-12-16_profile_consistency.py db_profiled.xlsx trials.xlsx --output consistency.xlsx
 # 기본 별도 출력: 공통코드_정의후보.xlsx (보고서와 같은 폴더). --codes-output 으로 변경.
+# 최종 파일은 임시 파일 이동 대신 openpyxl 재저장으로 직접 생성하고 ZIP/워크북 검증.
 # 원본 데이터값 구분자가 확인된 경우에만 --value-separator 옵션 지정.
 # =============================================================================
 # LLM 반복 판별 일관성 평가 프로그램 (2026-12-10)
@@ -464,17 +465,52 @@ def main():
     summary, details, review, manual, matrix, pairs = evaluate(
         source, cols, sheets, trials, invalids, groups, extras)
     rows, issues, candidate_count = build_code_details(args.source, details, args.value_separator, args.manual_report)
-    # 임시 파일을 모두 완성한 뒤 공개한다. 검증 실패 시 기존 입력은 변경하지 않는다.
+    # 임시 파일을 모두 완성한 뒤 최종 위치에 직접 재저장한다.
+    # Windows/보안 환경에서 임시 폴더 파일 이동 후 Excel 열기 실패가 보고되어 재저장 방식을 사용.
     from tempfile import TemporaryDirectory
     with TemporaryDirectory(dir=args.output.resolve().parent) as report_dir, TemporaryDirectory(dir=codes_output.resolve().parent) as codes_dir:
         report_tmp = Path(report_dir) / "report.xlsx"
         codes_tmp = Path(codes_dir) / "codes.xlsx"
         write_report(report_tmp, summary, pd.DataFrame(stats), details, review, manual, matrix, pairs)
         write_code_outputs(report_tmp, codes_tmp, rows, issues, candidate_count, codes_output.name)
-        report_tmp.replace(args.output)
-        codes_tmp.replace(codes_output)
+        created = []
+        try:
+            save_verified_workbook(report_tmp, args.output, created)
+            save_verified_workbook(codes_tmp, codes_output, created)
+        except Exception:
+            # 이번 실행에서 새로 만든 파일만 정리. 기존 파일 및 입력은 건드리지 않는다.
+            for p in created:
+                p.unlink(missing_ok=True)
+            raise
     print(f"판별보고서: {args.output}")
     print(f"공통코드 정의후보: {codes_output} / {candidate_count}개 컬럼 / {len(rows)}행")
+
+
+def save_verified_workbook(temp_path, final_path, created):
+    """사용자가 성공한 openpyxl 재저장 방식으로 최종 위치에 새 XLSX를 생성."""
+    from zipfile import ZipFile
+
+    wb = load_workbook(temp_path)
+    try:
+        expected_sheets = wb.sheetnames
+        # x 모드로 파일을 직접 생성: 기존 파일을 덮어쓰거나 이동하지 않는다.
+        with final_path.open("xb") as stream:
+            created.append(final_path)
+            wb.save(stream)
+    finally:
+        wb.close()
+
+    # 파일 전체 ZIP CRC와 워크북 시트 구성을 다시 검증한다.
+    with ZipFile(final_path) as archive:
+        bad = archive.testzip()
+        if bad is not None:
+            raise ValueError(f"엑셀 ZIP 검증 실패: {final_path} / {bad}")
+    check = load_workbook(final_path, read_only=True)
+    try:
+        if check.sheetnames != expected_sheets:
+            raise ValueError(f"엑셀 시트 검증 실패: {final_path}")
+    finally:
+        check.close()
 
 
 def original_values(raw, count, sep):
