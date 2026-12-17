@@ -1,5 +1,6 @@
-# 2026-12-16: DB Profile + 기존 Trial 검증, 상세/값확인 시트 추가. 원본 구분자 추측 금지.
+# 2026-12-17: 판별보고서와 공통코드 정의후보 파일 분리. 안정성기반 Y + DB SUCCESS 기준.
 # 실행: python 2026-12-16_profile_consistency.py db_profiled.xlsx trials.xlsx --output consistency.xlsx
+# 기본 별도 출력: 공통코드_정의후보.xlsx (보고서와 같은 폴더). --codes-output 으로 변경.
 # 원본 데이터값 구분자가 확인된 경우에만 --value-separator 옵션 지정.
 # =============================================================================
 # LLM 반복 판별 일관성 평가 프로그램 (2026-12-10)
@@ -31,7 +32,7 @@
 
 import argparse
 import json
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 import re
 from collections import Counter, defaultdict
 from itertools import combinations
@@ -273,6 +274,7 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
         ("완전 일치율", full_count / m),
         ("평균 일치율", sum(r["일치율(전체실행)"] for r in details) / m),
         ("검토 필요 원본 대상 수", sum(bool(r["검토사유"]) for r in details)),
+        ("안정성기반 Y 대상 수", sum(r["안정성기반판별"] == "Y" for r in details)),
         ("DB 조회 실패 또는 미확인 대상 수", sum(r.get("DB 조회 상태") != "SUCCESS" for r in details)),
         ("전체 시행 보류 대상 수", all_hold_count),
         ("Y/N 충돌 대상 수", sum(r["Y/N 충돌"] for r in details)),
@@ -295,7 +297,8 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
             ("시트 구성 및 판별 기준", pd.DataFrame({
                 "항목": ["01_평가요약", "02_전체판별결과", "03_검토필요대상",
                          "04_수동검토", "최빈판별", "안정성기반판별",
-                         "완전 일치율", "평균 일치율", "색상 기준", "해석 주의"],
+                         "완전 일치율", "평균 일치율", "색상 기준", "해석 주의",
+                         "05_값확인필요", "별도 공통코드 정의후보"],
                 "내용": [
                     "전체 반복 판별의 일치율 및 실행별 Y/N/보류 건수.",
                     "원본 후보 전체와 실행별 판별값 및 두 가지 종합 판별 결과.",
@@ -307,6 +310,8 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
                     "후보별 최빈값 횟수 / 전체 실행 횟수의 평균. 누락도 분모에 포함.",
                     "2번 시트: 연노랑은 검토 필요 행, 연빨강은 Y/N 충돌 또는 누락·중복·공란·비정상값 셀.",
                     "일치율은 반복 판별의 안정성을 나타내며 정확도를 보장하지 않음.",
+                    "정의후보 추출 시 원본 데이터값, DB 조회 상태 및 원본에만 존재하는 값 확인.",
+                    "안정성기반 Y 또는 수동 Y 중 DB 조회 성공 후보의 실제 DB 고유값을 값별 한 행으로 별도 파일에 저장. 불일치 후보는 검토 대상에도 유지.",
                 ]})),
             ("핵심 평가 지표", summary),
             ("실행별 판별 건수", stats[["실행", "Y", "N", "보류", "유효판별수",
@@ -394,7 +399,7 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
         summary_ws.column_dimensions["A"].width = 38
         summary_ws.column_dimensions["B"].width = 92
         # 설명 문장이 여러 줄이어도 잘리지 않도록 높이 확보.
-        for r in range(3, 13):
+        for r in range(3, 15):
             summary_ws.row_dimensions[r].height = 36
         summary_ws.freeze_panes = "A3"
 
@@ -408,16 +413,25 @@ def main():
     parser.add_argument("--trial-header-row", type=int, help="Trial 헤더 행 번호(모든 Trial 공통)")
     parser.add_argument("--sheets", nargs="+", help="평가할 Trial 시트명. 기본 전체 시트")
     parser.add_argument("--output", type=Path, default=Path("LLM_Consistency_Report.xlsx"))
+    parser.add_argument("--codes-output", type=Path, help="공통코드 정의후보 출력 경로 (기본: 보고서 폴더의 공통코드_정의후보.xlsx)")
     parser.add_argument("--value-separator", help="원본 데이터값 구분자 (예: 쉼표). 미지정 시 JSON 배열 또는 단일값만 자동 해석")
     parser.add_argument("--manual-report", type=Path, help="수동검토 완료된 이전 Consistency 파일")
     args = parser.parse_args()
     for v in (args.source_sheet, args.source_header_row, args.trial_header_row):
         if v is not None and v < 1:
             parser.error("시트/헤더 행 번호는 1 이상이어야 합니다.")
-    if args.output.resolve() in {args.source.resolve(), args.trials.resolve()}:
-        parser.error("출력 경로는 입력과 달라야 합니다.")
-    if args.output.exists():
-        parser.error("출력 파일이 이미 있습니다. 다른 출력 파일명을 지정하세요.")
+    codes_output = args.codes_output or args.output.with_name("공통코드_정의후보.xlsx")
+    inputs = {args.source.resolve(), args.trials.resolve()}
+    if args.manual_report:
+        inputs.add(args.manual_report.resolve())
+    outputs = [args.output, codes_output]
+    if len({p.resolve() for p in outputs}) != len(outputs) or any(p.resolve() in inputs for p in outputs):
+        parser.error("두 출력 경로는 서로 및 모든 입력 경로와 달라야 합니다.")
+    for p in outputs:
+        if p.suffix.lower() != ".xlsx":
+            parser.error(f"출력은 .xlsx 파일이어야 합니다: {p}")
+        if p.exists():
+            parser.error(f"출력 파일이 이미 있습니다: {p}. --output / --codes-output 으로 새 파일명을 지정하세요.")
     with pd.ExcelFile(args.source, engine="openpyxl") as book:
         if args.source_sheet > len(book.sheet_names):
             parser.error("원본 시트 번호가 범위를 벗어났습니다.")
@@ -449,9 +463,18 @@ def main():
             print(f"{s}: 유효 {len(v)}/{len(source)}, 오류/누락 {len(i)}, 원본외 {len(e)}")
     summary, details, review, manual, matrix, pairs = evaluate(
         source, cols, sheets, trials, invalids, groups, extras)
-    write_report(args.output, summary, pd.DataFrame(stats), details, review, manual, matrix, pairs)
-    append_code_details(args.output, args.source, details, args.value_separator, args.manual_report)
-    print(f"완료: {args.output}")
+    rows, issues, candidate_count = build_code_details(args.source, details, args.value_separator, args.manual_report)
+    # 임시 파일을 모두 완성한 뒤 공개한다. 검증 실패 시 기존 입력은 변경하지 않는다.
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory(dir=args.output.resolve().parent) as report_dir, TemporaryDirectory(dir=codes_output.resolve().parent) as codes_dir:
+        report_tmp = Path(report_dir) / "report.xlsx"
+        codes_tmp = Path(codes_dir) / "codes.xlsx"
+        write_report(report_tmp, summary, pd.DataFrame(stats), details, review, manual, matrix, pairs)
+        write_code_outputs(report_tmp, codes_tmp, rows, issues, candidate_count, codes_output.name)
+        report_tmp.replace(args.output)
+        codes_tmp.replace(codes_output)
+    print(f"판별보고서: {args.output}")
+    print(f"공통코드 정의후보: {codes_output} / {candidate_count}개 컬럼 / {len(rows)}행")
 
 
 def original_values(raw, count, sep):
@@ -480,7 +503,7 @@ def original_values(raw, count, sep):
         return [], "원본 고유값 개수/공란/NULL 확인 필요"
     return list(dict.fromkeys(vals)), ""
 
-def append_code_details(path, source_path, details, separator, manual_path):
+def build_code_details(source_path, details, separator, manual_path):
     # 전체 DB 값은 Values 시트에서 읽는다. 문자열 그대로 비교하며 원천별로만 중복 제거.
     vals=defaultdict(dict)
     with pd.ExcelFile(source_path,engine="openpyxl") as book:
@@ -506,54 +529,96 @@ def append_code_details(path, source_path, details, separator, manual_path):
             raise ValueError("수동검토 파일과 현재 검토 대상 불일치")
     rows=[]
     issues=[]
+    candidate_count=0
     for r in details.to_dict("records"):
         key=tuple(str(r[c]).strip() for c in KEY)
-        auto=r["완전일치"] and r["안정성기반판별"]=="Y" and not r["검토사유"]
-        if not (auto or manual.get(key)=="Y"):
+        # 기존 안정성 판정 기준을 변경하지 않는다: Y/Y/보류도 안정성 Y.
+        # 수동 N/보류는 자동 Y보다 우선하여 제외한다.
+        manual_decision=manual.get(key,"")
+        auto=r["안정성기반판별"]=="Y"
+        if (manual_decision or ("Y" if auto else ""))!="Y":
             continue
         no=str(r.get("No","")).strip()
-        trace={"No":no,"시스템":key[0],"테이블":key[1],"컬럼":key[2]}
-        original, issue=original_values(str(r.get("데이터값","")),str(r.get("고유값 개수","")),separator)
+        standard_name=r.get("표준 한글 컬럼명", "")
+        trace={"No":no,"시스템":key[0],"테이블":key[1],"컬럼":key[2],"표준 한글 컬럼명":standard_name}
+        count=r.get("고유값 개수",r.get("코드값 개수",""))
+        original, issue=original_values(str(r.get("데이터값","")),str(count),separator)
         db_values=vals.get(no,{})
         if r.get("DB 조회 상태")=="SUCCESS" and len(db_values)!=int(float(r["DB 고유값 개수"])):
             raise ValueError("DB Values와 Profile 개수 불일치: No "+no)
-        if issue or r.get("DB 조회 상태")!="SUCCESS" or not (original or db_values):
-            issues.append({**trace,"확인사항":"; ".join(x for x in [issue,"DB 조회 실패" if r.get("DB 조회 상태")!="SUCCESS" else "","확인된 값 없음" if not (original or db_values) else ""] if x),"원본 데이터값":r.get("데이터값","")})
-        for value in dict.fromkeys([*original,*db_values]):
-            rows.append({"공통코드그룹":"","공통코드그룹명":r.get("표준 한글 컬럼명",""),"공통코드":value,"공통코드명":"",**trace,
-                         "값 출처":"기존+DB" if value in original and value in db_values else "기존" if value in original else "DB",
-                         "DB 표본 빈도":db_values.get(value,""),"판별 출처":"AI 3회 일치" if auto else "수동 Y"})
-    wb=load_workbook(path)
-    def add(name,headers,records):
+        db_success=r.get("DB 조회 상태")=="SUCCESS"
+        original_only=[v for v in original if v not in db_values]
+        checks=[issue, "DB 조회 실패" if not db_success else "",
+                "DB 고유값 없음" if not db_values else "",
+                "원본에만 존재하는 값 확인 필요" if original_only else ""]
+        if any(checks):
+            issues.append({**trace,"확인사항":"; ".join(x for x in checks if x),
+                           "원본 데이터값":r.get("데이터값",""),
+                           "원본에만 존재하는 값":json.dumps(original_only,ensure_ascii=False) if original_only else ""})
+        if not db_success or not db_values:
+            continue
+        candidate_count+=1
+        # 자동 생성은 DB에서 확인된 비NULL 실제 고유값만. 원본에만 있는 값은 보고서에서 확인.
+        for value in db_values:
+            rows.append({**trace,"공통코드그룹":"","공통코드그룹명":standard_name,
+                         "공통코드":value,"공통코드명":"",
+                         "값 출처":"기존+DB" if value in original else "DB",
+                         "DB 표본 빈도":db_values[value],
+                         "판별 출처":"수동 Y" if manual_decision=="Y" else "AI 안정성기반 Y",
+                         "검토사유":r["검토사유"]})
+    return rows, issues, candidate_count
+
+
+def write_code_outputs(report_path, codes_path, rows, issues, candidate_count, codes_name):
+    report=load_workbook(report_path)
+    codes=Workbook()
+    codes.remove(codes.active)
+
+    def add(wb,name,headers,records,fill_pending=False):
         ws=wb.create_sheet(name)
         ws.append(headers)
         for c in ws[1]:
             c.fill=PatternFill("solid",fgColor="24476A")
             c.font=Font(bold=True,color="FFFFFF")
-        for record in records:
-            ws.append([record.get(h,"") for h in headers])
-            for c in ws[ws.max_row]:
-                if c.data_type=="f": c.data_type="s"
-            if name.startswith("05_"):
-                for j in (1,4):
-                    ws.cell(ws.max_row,j).fill=PatternFill("solid",fgColor="FFF2CC")
+        pending=[headers.index(h)+1 for h in ("공통코드그룹","공통코드명") if h in headers]
+        yellow=PatternFill("solid",fgColor="FFF2CC")
+        for row_idx, record in enumerate(records, 2):
+            values=[record.get(h,"") for h in headers]
+            ws.append(values)
+            for j,value in enumerate(values,1):
+                if isinstance(value,str):
+                    ws.cell(row_idx,j).data_type="s"
+            if fill_pending:
+                for j in pending:
+                    ws.cell(row_idx,j).fill=yellow
         ws.freeze_panes="A2"
         ws.auto_filter.ref=ws.dimensions
         for i,h in enumerate(headers,1):
-            ws.column_dimensions[get_column_letter(i)].width=24 if i!=3 else 38
-    headers=["공통코드그룹","공통코드그룹명","공통코드","공통코드명","No","시스템","테이블","컬럼","값 출처","DB 표본 빈도","판별 출처"]
-    # Excel 행 한도에 맞춰 필요한 경우 상세 시트 분할.
+            ws.column_dimensions[get_column_letter(i)].width=38 if h in ("공통코드","표준 한글 컬럼명","확인사항","검토사유","원본 데이터값","원본에만 존재하는 값") else 24
+
+    headers=["No","시스템","테이블","컬럼","표준 한글 컬럼명",
+             "공통코드그룹","공통코드그룹명","공통코드","공통코드명",
+             "값 출처","DB 표본 빈도","판별 출처","검토사유"]
     for i in range(0,max(1,len(rows)),1048575):
-        add("05_공통코드상세"+("_"+str(i//1048575+1) if i else ""),headers,rows[i:i+1048575])
-    add("06_값확인필요",["No","시스템","테이블","컬럼","확인사항","원본 데이터값"],issues)
-    ws=wb["01_평가요약"]
-    ws.append(["공통코드 상세 행수",len(rows)])
+        add(codes,"공통코드_정의후보"+("_"+str(i//1048575+1) if i else ""),
+            headers,rows[i:i+1048575],fill_pending=True)
+    add(report,"05_값확인필요",["No","시스템","테이블","컬럼","표준 한글 컬럼명",
+                             "확인사항","원본 데이터값","원본에만 존재하는 값"],issues)
+    ws=report["01_평가요약"]
+    ws.append(["공통코드 정의후보 파일",codes_name])
+    ws.append(["공통코드 정의후보 컬럼 수",candidate_count])
+    ws.append(["공통코드 정의후보 데이터 행수",len(rows)])
     ws.append(["값 확인 필요 후보 수",len(issues)])
-    ws.append(["상세 생성 기준","DB 성공 및 전 시행 Y, 또는 수동 Y. 표본 기반 후보이며 그룹/코드명 미정."])
-    temp=path.with_name(path.stem+".detail.tmp.xlsx")
-    wb.save(temp)
-    temp.replace(path)
+    ws.append(["상세 생성 기준","안정성기반 Y 또는 수동 Y + DB 조회 성공. 실제 DB 비NULL 고유값만 추출. 그룹/코드명 미정."])
+    for c in ws[ws.max_row]:
+        c.alignment=Alignment(vertical="top",wrap_text=True)
+    ws.row_dimensions[ws.max_row].height=36
+    report.save(report_path)
+    codes.save(codes_path)
+    report.close()
+    codes.close()
 
 
 if __name__ == "__main__":
     main()
+
