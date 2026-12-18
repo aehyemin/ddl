@@ -1,3 +1,4 @@
+# 2026-12-18: 정의후보에 원천 데이터 타입/길이 추가. 길이 미조회 시 공란; Code Candidate Metadata로 보완.
 # 2026-12-17: 판별보고서와 공통코드 정의후보 파일 분리. 안정성기반 Y + DB SUCCESS 기준.
 # 실행: python 2026-12-16_profile_consistency.py db_profiled.xlsx trials.xlsx --output consistency.xlsx
 # 기본 별도 출력: 공통코드_정의후보.xlsx (보고서와 같은 폴더). --codes-output 으로 변경.
@@ -596,7 +597,9 @@ def build_code_details(source_path, details, separator, manual_path):
         candidate_count+=1
         # 자동 생성은 DB에서 확인된 비NULL 실제 고유값만. 원본에만 있는 값은 보고서에서 확인.
         for value in db_values:
-            rows.append({**trace,"공통코드그룹":"","공통코드그룹명":standard_name,
+            rows.append({**trace,"원천 데이터 타입":r.get("DB 데이터 타입",""),
+                         "원천 데이터 길이":r.get("DB 데이터 길이",""),
+                         "공통코드그룹":"","공통코드그룹명":standard_name,
                          "공통코드":value,"공통코드명":"",
                          "값 출처":"기존+DB" if value in original else "DB",
                          "DB 표본 빈도":db_values[value],
@@ -633,6 +636,7 @@ def write_code_outputs(report_path, codes_path, rows, issues, candidate_count, c
             ws.column_dimensions[get_column_letter(i)].width=38 if h in ("공통코드","표준 한글 컬럼명","확인사항","검토사유","원본 데이터값","원본에만 존재하는 값") else 24
 
     headers=["No","시스템","테이블","컬럼","표준 한글 컬럼명",
+             "원천 데이터 타입","원천 데이터 길이",
              "공통코드그룹","공통코드그룹명","공통코드","공통코드명",
              "값 출처","DB 표본 빈도","판별 출처","검토사유"]
     for i in range(0,max(1,len(rows)),1048575):
