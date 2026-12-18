@@ -1,7 +1,7 @@
 # 2026-12-18: 기존 공통코드 정의후보 XLSX에 원천 컬럼 타입/선언 길이 추가.
 # 코드/공통코드 헤더 모두 허용. 시트명은 자동 감지하거나 Sheet Name으로 지정.
 # 새 Langflow 플로우에 이 컴포넌트만 추가. LLM/표본 조회/원본 파일 변경 없음.
-# ERP -> SAP (기존 retry_profiler와 동일). 숫자/날짜 등 선언 길이 비적용 타입은 공란.
+# ERP -> SAP (기존 retry_profiler와 동일). 모든 타입의 길이 조회: 문자형 기존 표기 유지, 나머지는 max_length 바이트.
 from pathlib import Path
 from zipfile import ZipFile
 from openpyxl import load_workbook
@@ -34,12 +34,13 @@ def key_from(system, table, column):
     return schema, parts[-1], column
 
 def declared_length(base_type, max_length):
+    # 기존 문자형 길이 표기 유지, 그 외 모든 타입은 SQL Server max_length(바이트).
+    # text/ntext/image의 경우 max_length는 저장 포인터 길이일 수 있음.
     base = str(base_type or "").lower()
-    if base not in ("char", "varchar", "nchar", "nvarchar", "binary", "varbinary"):
-        return None
-    if int(max_length) == -1:
+    n = int(max_length)
+    if n == -1:
         return "MAX"
-    return int(max_length) // 2 if base in ("nchar", "nvarchar") else int(max_length)
+    return n // 2 if base in ("nchar", "nvarchar") else n
 
 def choose_sheets(wb, sheet_name=""):
     if sheet_name.strip():
