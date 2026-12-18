@@ -1,4 +1,5 @@
 # 2026-12-18: 기존 공통코드 정의후보 XLSX에 원천 컬럼 타입/선언 길이 추가.
+# 코드/공통코드 헤더 모두 허용. 시트명은 자동 감지하거나 Sheet Name으로 지정.
 # 새 Langflow 플로우에 이 컴포넌트만 추가. LLM/표본 조회/원본 파일 변경 없음.
 # ERP -> SAP (기존 retry_profiler와 동일). 숫자/날짜 등 선언 길이 비적용 타입은 공란.
 from pathlib import Path
@@ -40,17 +41,37 @@ def declared_length(base_type, max_length):
         return "MAX"
     return int(max_length) // 2 if base in ("nchar", "nvarchar") else int(max_length)
 
-def update_workbook(wb, cursor, log):
+def choose_sheets(wb, sheet_name=""):
+    if sheet_name.strip():
+        if sheet_name.strip() not in wb.sheetnames:
+            raise ValueError("지정한 Sheet Name이 존재하지 않습니다.")
+        return [wb[sheet_name.strip()]]
+    # 자동 선택: 기존 산출물의 전체 분할 시트를 우선 지원.
     sheets = [ws for ws in wb.worksheets
               if ws.title == "공통코드_정의후보" or ws.title.startswith("공통코드_정의후보_")]
-    if not sheets:
-        raise ValueError("공통코드_정의후보 시트 없음")
+    if sheets:
+        return sheets
+    # 사용자 양식은 시트명과 무관하게 첫 행의 식별키 및 코드 헤더로 찾는다.
+    matches = []
+    for ws in wb.worksheets:
+        headers = [str(c.value or "").strip() for c in ws[1]]
+        if all(headers.count(h) == 1 for h in ("시스템", "테이블", "컬럼")) and sum(headers.count(h) for h in ("코드", "공통코드")) == 1:
+            matches.append(ws)
+    if len(matches) != 1:
+        raise ValueError("공통코드 후보 시트를 자동 선택할 수 없습니다. Sheet Name을 지정하세요.")
+    return matches
+
+
+def update_workbook(wb, cursor, log, sheet_name=""):
+    sheets = choose_sheets(wb, sheet_name)
     jobs, failures, cache = [], [], {}
     for ws in sheets:
         headers = [str(c.value or "").strip() for c in ws[1]]
-        for h in ("시스템", "테이블", "컬럼", "공통코드"):
+        for h in ("시스템", "테이블", "컬럼"):
             if headers.count(h) != 1:
                 raise ValueError(f"{ws.title}: 필수 헤더 누락/중복: {h}")
+        if sum(headers.count(h) for h in ("코드", "공통코드")) != 1:
+            raise ValueError(f"{ws.title}: 코드 또는 공통코드 헤더가 하나 필요합니다.")
         for h in (TYPE_HEADER, LENGTH_HEADER):
             if headers.count(h) > 1:
                 raise ValueError(f"{ws.title}: 중복 헤더: {h}")
@@ -124,6 +145,7 @@ class CodeCandidateMetadata(Component):
         StrInput(name="file_path", display_name="Candidate Excel Path", required=True),
         SecretStrInput(name="connection_string", display_name="DB Connection String", required=True),
         StrInput(name="output_path", display_name="Output Excel Path", value="", required=False),
+        StrInput(name="sheet_name", display_name="Sheet Name", value="", required=False),
         IntInput(name="timeout_seconds", display_name="Query Timeout Seconds", value=30),
     ]
     outputs = [Output(name="saved_file", display_name="Saved Excel", method="run")]
@@ -163,7 +185,7 @@ class CodeCandidateMetadata(Component):
                 cursor = conn.cursor()
             except Exception as e:
                 raise RuntimeError("DB connection failed: " + type(e).__name__) from None
-            ok, total, rows, errors = update_workbook(wb, cursor, self.log)
+            ok, total, rows, errors = update_workbook(wb, cursor, self.log, self.sheet_name or "")
             expected = wb.sheetnames
             # 임시 파일 이동 대신 최종 경로에 직접 저장.
             with out.open("xb") as stream:
