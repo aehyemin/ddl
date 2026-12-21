@@ -27,8 +27,6 @@ def iter1_exception(row):
     table = str(row.get("테이블", "")).strip().rsplit(".", 1)[-1].upper()
     column = str(row.get("컬럼", "")).strip().upper()
     err = compact(row.get("DB 조회 오류"))
-    if err.startswith("COLUMN_NOT_FOUND"):
-        return "원천 컬럼 미존재 또는 조회 권한 확인 필요"
     if err not in ("OPERATIONALERRORSQLSTATE=HYT00", "OPERATIONALERRORSQLSTATEHYT00", "HYT00"):
         return ""
     if system in ("LAS", "LAS(법무)", "LAS(법무시스템)"):
@@ -39,6 +37,17 @@ def iter1_exception(row):
     if system in ("SFDC", "CRM") and table == "CONTENTVERSION" and column == "VERSIONDATA":
         return "SFDC ContentVersion.VersionData 파일 데이터"
     return ""
+
+
+def review_reason(error):
+    code = str(error or "").strip().upper()
+    if code.startswith("COLUMN_NOT_FOUND"):
+        return "컬럼 미존재 또는 조회 권한 확인 필요"
+    if code.startswith("TABLE_NOT_FOUND"):
+        return "테이블 미존재 또는 조회 권한 확인 필요"
+    if "HYT00" in code:
+        return "조회 시간 초과"
+    return "기타 DB 조회 실패"
 
 
 def null_profile(p, groups):
@@ -124,7 +133,7 @@ def convert(folder, output):
     basic = ["No","시스템","테이블","컬럼","Column 설명","데이터값","고유값 개수"]
     missing_headers = basic[:5] + ["제외 사유", "DB 조회 오류"]
     append_safe(mws, missing_headers)
-    missing = 0
+    missing = llm_candidates = 0
     for sheet, widths in ((pws,[10,22,32,32,42,50,16]),(mws,[10,22,32,32,42,30,44])):
         for letter, width in zip("ABCDEFG", widths):
             sheet.column_dimensions[letter].width = width
@@ -135,12 +144,13 @@ def convert(folder, output):
         groups = obj["values"]
         if any(str(v["No"]) != str(p["No"]) for v in groups):
             raise ValueError("Checkpoint No mismatch")
+        if p["DB 조회 상태"] not in ("SUCCESS","FAILED"):
+            raise ValueError(f"Unknown DB status at ordinal {i}")
         p.update(null_profile(p,groups))
         if signed_count > 1 and p["자동 제외 사유"] == "LAS SignedContract 문서 데이터":
             p.update({"판별 대상 여부":"Y","자동 제외 사유":""})
             print("SignedContract HYT00 여러 건: 자동 N 보류, 확인 필요 No",p["No"])
         exceptions += bool(iter1_exception(p) and p["판별 대상 여부"] == "N")
-        unresolved += p["DB 조회 상태"]=="FAILED" and p["판별 대상 여부"]=="Y"
         auto_excluded += p["판별 대상 여부"] == "N"
         if p["DB 조회 상태"] == "SUCCESS":
             success += 1
@@ -162,14 +172,19 @@ def convert(folder, output):
             append_safe(pws,pheaders)
         if set(p) != set(pheaders):
             raise ValueError("Profile header mismatch")
-        if p["자동 제외 사유"] == "원천 컬럼 미존재 또는 조회 권한 확인 필요":
-            append_safe(mws, [p[h] for h in basic[:5]] + [p["자동 제외 사유"], p["DB 조회 오류"]])
+        if p["DB 조회 상태"] == "FAILED" and p["판별 대상 여부"] != "N":
+            error = p.get("DB 조회 오류", "")
+            append_safe(mws, [p[h] for h in basic[:5]] + [review_reason(error), error])
             missing += 1
         else:
+            llm_candidates += p["판별 대상 여부"] == "Y"
+            unresolved += p["DB 조회 상태"] == "FAILED" and p["판별 대상 여부"] == "Y"
             append_safe(pws,[p[h] for h in pheaders])
         vcount += len(groups)
         if i % 200 == 0 or i == expected:
             print(f"Excel rows: candidates {i}/{expected}, values {vcount}",flush=True)
+    if missing + auto_excluded + llm_candidates != expected or unresolved:
+        raise ValueError("Profile counts inconsistent")
     mws.auto_filter.ref = f"A1:G{missing+1}"
     pws.auto_filter.ref = f"A1:{__import__('openpyxl').utils.get_column_letter(len(pheaders))}{expected-missing+1}"
     output.parent.mkdir(parents=True,exist_ok=True)
@@ -184,7 +199,7 @@ def convert(folder, output):
     finally:
         if temp.exists():
             temp.unlink()
-    print(f"Saved: {output} / cleaned={expected-missing} missing_columns={missing} success={success} failed={expected-success} auto_excluded={auto_excluded-missing} exceptions={exceptions-missing} unresolved={unresolved} llm_candidates={expected-auto_excluded} values={vcount} / {time.monotonic()-started:.1f}s",flush=True)
+    print(f"Saved: {output} / cleaned={expected-missing} missing_columns={missing} success={success} failed={expected-success} auto_excluded={auto_excluded} exceptions={exceptions} unresolved={unresolved} llm_candidates={llm_candidates} values={vcount} / {time.monotonic()-started:.1f}s",flush=True)
 
 def main():
     parser=argparse.ArgumentParser()
