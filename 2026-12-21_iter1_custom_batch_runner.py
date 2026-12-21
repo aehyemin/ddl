@@ -50,6 +50,29 @@ def worker_lock(path):
                 fcntl.flock(f.fileno(),fcntl.LOCK_UN)
 
 
+def iter1_exception(row):
+    if row.get("DB 조회 상태") != "FAILED":
+        return ""
+    def compact(v):
+        return "".join(str(v).upper().split())
+    system = compact(row.get("시스템"))
+    table = str(row.get("테이블", "")).strip().rsplit(".", 1)[-1].upper()
+    column = str(row.get("컬럼", "")).strip().upper()
+    err = compact(row.get("DB 조회 오류"))
+    if system == "SRM" and table == "ESIFCST" and err == "COLUMN_NOT_FOUND_OR_NOT_VISIBLE":
+        return "SRM 원천 컬럼 미존재"
+    if err not in ("OPERATIONALERRORSQLSTATE=HYT00", "OPERATIONALERRORSQLSTATEHYT00", "HYT00"):
+        return ""
+    if system in ("LAS", "LAS(법무)", "LAS(법무시스템)"):
+        if table == "FILES" and column == "DOCUMENTSTRING":
+            return "LAS Files.DocumentString 파일 데이터"
+        if table == "SIGNEDCONTRACT" or column == "SIGNEDCONTRACT":
+            return "LAS SignedContract 문서 데이터"
+    if system in ("SFDC", "CRM") and table == "CONTENTVERSION" and column == "VERSIONDATA":
+        return "SFDC ContentVersion.VersionData 파일 데이터"
+    return ""
+
+
 class CustomBatchRunner(Component):
     display_name = "Custom Batch Runner"
     description = "Run LLM batches with compatible DataFrame output"
@@ -108,6 +131,14 @@ class CustomBatchRunner(Component):
                 if not isinstance(parsed, list):
                     raise ValueError("Batch input must be JSON array")
                 mode = row.get("mode","LLM")
+                if mode == "AUTO_EXCEPTION":
+                    if not parsed or not all(iter1_exception(r) for r in parsed):
+                        raise ValueError("Invalid AUTO_EXCEPTION batch")
+                    result["model_response"] = json.dumps([
+                        {"No": r["No"], "공통코드 여부": "N", "판별근거": "자동 제외: " + iter1_exception(r) + " (LLM 미호출)"}
+                        for r in parsed], ensure_ascii=False)
+                    result["runner_ms"] = round((time.monotonic()-t)*1000,3)
+                    return result
                 if mode == "AUTO_LONG":
                     if not parsed or any(r["DB 조회 상태"] != "FAILED" or r["DB 조회 오류"] != "VALUE_TOO_LONG" for r in parsed):
                         raise ValueError("Invalid AUTO_LONG batch")

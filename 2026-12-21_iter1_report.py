@@ -111,6 +111,34 @@ def make_key(row, mapping):
     return tuple(str(row.iloc[mapping[k]]).strip() for k in KEY)
 
 
+def iter1_exception(row):
+    if row.get("DB 조회 상태") != "FAILED":
+        return ""
+    def compact(v):
+        return "".join(str(v).upper().split())
+    system = compact(row.get("시스템"))
+    table = str(row.get("테이블", "")).strip().rsplit(".", 1)[-1].upper()
+    column = str(row.get("컬럼", "")).strip().upper()
+    err = compact(row.get("DB 조회 오류"))
+    if system == "SRM" and table == "ESIFCST" and err == "COLUMN_NOT_FOUND_OR_NOT_VISIBLE":
+        return "SRM 원천 컬럼 미존재"
+    if err not in ("OPERATIONALERRORSQLSTATE=HYT00", "OPERATIONALERRORSQLSTATEHYT00", "HYT00"):
+        return ""
+    if system in ("LAS", "LAS(법무)", "LAS(법무시스템)"):
+        if table == "FILES" and column == "DOCUMENTSTRING":
+            return "LAS Files.DocumentString 파일 데이터"
+        if table == "SIGNEDCONTRACT" or column == "SIGNEDCONTRACT":
+            return "LAS SignedContract 문서 데이터"
+    if system in ("SFDC", "CRM") and table == "CONTENTVERSION" and column == "VERSIONDATA":
+        return "SFDC ContentVersion.VersionData 파일 데이터"
+    return ""
+
+
+def exception_excluded(row):
+    reason = iter1_exception(row)
+    return bool(reason and row.get("판별 대상 여부") == "N" and row.get("자동 제외 사유") == reason)
+
+
 def long_excluded(row):
     return (row.get("판별 대상 여부")=="N" and row.get("자동 제외 사유")=="VALUE_TOO_LONG"
             and row.get("DB 조회 상태")=="FAILED" and row.get("DB 조회 오류")=="VALUE_TOO_LONG")
@@ -177,7 +205,7 @@ def read_trial(book, sheet, header_row, source):
             invalid[key] = "누락"
         elif len(items) > 1:
             invalid[key] = "중복"
-        elif source[key].get("판별 대상 여부")=="N" and (items[0]["판별"]!="N" or items[0]["근거"]!=("자동 제외: VALUE_TOO_LONG (LLM 미호출)" if long_excluded(source[key]) else "자동 제외: 샘플 기준 SQL NULL 또는 문자열 NULL 100% (LLM 미호출)")):
+        elif source[key].get("판별 대상 여부")=="N" and (items[0]["판별"]!="N" or items[0]["근거"]!=("자동 제외: "+iter1_exception(source[key])+" (LLM 미호출)" if exception_excluded(source[key]) else "자동 제외: VALUE_TOO_LONG (LLM 미호출)" if long_excluded(source[key]) else "자동 제외: 샘플 기준 SQL NULL 또는 문자열 NULL 100% (LLM 미호출)")):
             invalid[key] = "비정상값"
         elif items[0]["판별"] not in LABELS:
             invalid[key] = "공란" if not items[0]["판별"] else "비정상값"
@@ -217,7 +245,7 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
         mode_label = "/".join(modes)
         stable_label = modes[0] if complete and len(modes) == 1 and not yn_conflict else "보류"
         all_hold = complete and counts["보류"] == n
-        db_failed = metadata.get("DB 조회 상태") != "SUCCESS" and not long_excluded(metadata)
+        db_failed = metadata.get("DB 조회 상태") != "SUCCESS" and not long_excluded(metadata) and not exception_excluded(metadata)
         needs_review = not full_agreement or all_hold or db_failed
         issues = []
         if db_failed:
@@ -282,7 +310,9 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
     summary = [
         ("원본 후보 수", m),
         ("실행 횟수", n),
-        ("NULL 100% 자동 제외 대상 수", sum(r.get("판별 대상 여부")=="N" and not long_excluded(r) for r in details)),
+        ("NULL 100% 자동 제외 대상 수", sum(r.get("판별 대상 여부")=="N" and not long_excluded(r) and not exception_excluded(r) for r in details)),
+        ("파일·문서 자동 N", sum(exception_excluded(r) and not iter1_exception(r).startswith("SRM") for r in details)),
+        ("SRM 원천 컬럼 미존재 제외", sum(exception_excluded(r) and iter1_exception(r).startswith("SRM") for r in details)),
         ("VALUE_TOO_LONG 자동 제외 대상 수", sum(long_excluded(r) for r in details)),
         ("LLM 판별 대상 수", sum(r.get("판별 대상 여부")!="N" for r in details)),
         ("LLM 대상 완전 일치율", (sum(r["완전일치"] for r in details if r.get("판별 대상 여부")!="N") /
@@ -317,7 +347,7 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
                          "완전 일치율", "평균 일치율", "색상 기준", "해석 주의",
                          "05_값확인필요", "별도 공통코드 정의후보"],
                 "내용": [
-                    "전체 반복 판별의 일치율 및 실행별 Y/N/보류 건수. NULL 100%와 VALUE_TOO_LONG 자동 제외는 N으로 기록하며 LLM 대상 완전 일치율은 별도 제공.",
+                    "전체 반복 판별의 일치율 및 실행별 Y/N/보류 건수. NULL 100%, VALUE_TOO_LONG 및 확인된 예외는 N으로 기록하며 LLM 대상 완전 일치율은 별도 제공.",
                     "원본 후보 전체와 실행별 판별값 및 두 가지 종합 판별 결과.",
                     "DB 조회 성공 및 모든 시행 Y 또는 N 일치만 제외. DB 실패, 전체 시행 보류, 불일치, 누락·중복·공란·비정상값 및 원본 외 반환 포함.",
                     "검토 필요 원본 후보만 제공. AI 결과 없이 독립 판별하며 공통코드 여부와 검토비고를 직접 작성. 원본 외 반환은 3번 시트에서 확인.",

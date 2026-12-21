@@ -19,6 +19,29 @@ from lfx.io import DataFrameInput, IntInput, Output
 from lfx.schema import DataFrame
 
 
+def iter1_exception(row):
+    if row.get("DB 조회 상태") != "FAILED":
+        return ""
+    def compact(v):
+        return "".join(str(v).upper().split())
+    system = compact(row.get("시스템"))
+    table = str(row.get("테이블", "")).strip().rsplit(".", 1)[-1].upper()
+    column = str(row.get("컬럼", "")).strip().upper()
+    err = compact(row.get("DB 조회 오류"))
+    if system == "SRM" and table == "ESIFCST" and err == "COLUMN_NOT_FOUND_OR_NOT_VISIBLE":
+        return "SRM 원천 컬럼 미존재"
+    if err not in ("OPERATIONALERRORSQLSTATE=HYT00", "OPERATIONALERRORSQLSTATEHYT00", "HYT00"):
+        return ""
+    if system in ("LAS", "LAS(법무)", "LAS(법무시스템)"):
+        if table == "FILES" and column == "DOCUMENTSTRING":
+            return "LAS Files.DocumentString 파일 데이터"
+        if table == "SIGNEDCONTRACT" or column == "SIGNEDCONTRACT":
+            return "LAS SignedContract 문서 데이터"
+    if system in ("SFDC", "CRM") and table == "CONTENTVERSION" and column == "VERSIONDATA":
+        return "SFDC ContentVersion.VersionData 파일 데이터"
+    return ""
+
+
 class ProfileBatchBuilder(Component):
     display_name = "Profile Batch Builder"
     description = "후보 데이터 분할 및 반복 실행 구성"
@@ -82,10 +105,13 @@ class ProfileBatchBuilder(Component):
             )
         )
 
-        auto, llm, long_values = [], [], []
+        auto, llm, long_values, exceptions = [], [], [], []
         for record in records:
             flag = record.pop("판별 대상 여부")
             why = record.pop("자동 제외 사유")
+            if flag == "N" and why and why == iter1_exception(record):
+                exceptions.append(record)
+                continue
             error = record.pop("DB 조회 오류")
             if record["DB 조회 상태"] == "FAILED" and error == "VALUE_TOO_LONG":
                 if flag != "N" or why != error:
@@ -110,7 +136,7 @@ class ProfileBatchBuilder(Component):
 
         for trial in range(1, self.trial_count + 1):
             batch = 0
-            for mode, items in (("LLM", llm), ("AUTO_NULL", auto), ("AUTO_LONG", long_values)):
+            for mode, items in (("LLM", llm), ("AUTO_NULL", auto), ("AUTO_LONG", long_values), ("AUTO_EXCEPTION", exceptions)):
                 for start in range(0, len(items), self.batch_size):
                     chunk = items[start:start + self.batch_size]
                     batch += 1
@@ -119,7 +145,7 @@ class ProfileBatchBuilder(Component):
                         "mode": mode, "data": json.dumps(chunk, ensure_ascii=False),
                     })
 
-        self.status = (f"LLM 후보 {len(llm)} / NULL 자동 제외 {len(auto)} / 장문 자동 제외 {len(long_values)} / "
+        self.status = (f"LLM 후보 {len(llm)} / NULL 자동 제외 {len(auto)} / 장문 자동 제외 {len(long_values)} / 예외 {len(exceptions)} / "
                        f"LLM 요청 {sum(b['mode']=='LLM' for b in batches)} / Trial {self.trial_count}")
 
         return DataFrame(batches)

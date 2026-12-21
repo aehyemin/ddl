@@ -18,9 +18,36 @@ VALUE_HEADERS = ["No", "데이터값", "빈도", "SQL NULL"]
 NULL_HEADERS = ["DB 문자열 NULL 개수", "DB 유효 데이터 개수", "DB 통합 NULL 비율", "판별 대상 여부", "자동 제외 사유"]
 AUTO_REASON = "샘플 기준 SQL NULL 또는 문자열 NULL 100%"
 
+def iter1_exception(row):
+    if row.get("DB 조회 상태") != "FAILED":
+        return ""
+    def compact(v):
+        return "".join(str(v).upper().split())
+    system = compact(row.get("시스템"))
+    table = str(row.get("테이블", "")).strip().rsplit(".", 1)[-1].upper()
+    column = str(row.get("컬럼", "")).strip().upper()
+    err = compact(row.get("DB 조회 오류"))
+    if system == "SRM" and table == "ESIFCST" and err == "COLUMN_NOT_FOUND_OR_NOT_VISIBLE":
+        return "SRM 원천 컬럼 미존재"
+    if err not in ("OPERATIONALERRORSQLSTATE=HYT00", "OPERATIONALERRORSQLSTATEHYT00", "HYT00"):
+        return ""
+    if system in ("LAS", "LAS(법무)", "LAS(법무시스템)"):
+        if table == "FILES" and column == "DOCUMENTSTRING":
+            return "LAS Files.DocumentString 파일 데이터"
+        if table == "SIGNEDCONTRACT" or column == "SIGNEDCONTRACT":
+            return "LAS SignedContract 문서 데이터"
+    if system in ("SFDC", "CRM") and table == "CONTENTVERSION" and column == "VERSIONDATA":
+        return "SFDC ContentVersion.VersionData 파일 데이터"
+    return ""
+
+
 def null_profile(p, groups):
     result = dict.fromkeys(NULL_HEADERS, "")
     result["판별 대상 여부"] = "Y"
+    reason = iter1_exception(p)
+    if reason:
+        result.update({"판별 대상 여부": "N", "자동 제외 사유": reason})
+        return result
     if p["DB 조회 상태"] == "FAILED" and p.get("DB 조회 오류") == "VALUE_TOO_LONG":
         result.update({"판별 대상 여부": "N", "자동 제외 사유": "VALUE_TOO_LONG"})
         return result
@@ -75,9 +102,11 @@ def convert(folder, output):
     if output.resolve() in {(folder/x).resolve() for x in ("profiles.jsonl","manifest.json","excluded.json","progress.log")}:
         raise ValueError("Output must not replace checkpoint files")
     # 먼저 완료 상태 확인. 부분 조회 결과로 최종 엑셀 생성 금지.
-    count = 0
+    count = signed_count = 0
     for obj in records(folder/"profiles.jsonl"):
         count += 1
+        if iter1_exception(obj["profile"]) == "LAS SignedContract 문서 데이터":
+            signed_count += 1
     if count != expected:
         raise ValueError(f"Checkpoint incomplete: {count}/{expected}. Resume Flow 1.")
     excluded = json.loads((folder/"excluded.json").read_text(encoding="utf-8"))
@@ -95,13 +124,18 @@ def convert(folder, output):
     basic = ["No","시스템","테이블","컬럼","Column 설명","데이터값","고유값 개수"]
     append_safe(hws,basic)
     pheaders = None
-    success = auto_excluded = vcount = 0
+    success = auto_excluded = vcount = exceptions = unresolved = 0
     for i, obj in enumerate(records(folder/"profiles.jsonl"), 1):
         p = dict(obj["profile"])
         groups = obj["values"]
         if any(str(v["No"]) != str(p["No"]) for v in groups):
             raise ValueError("Checkpoint No mismatch")
         p.update(null_profile(p,groups))
+        if signed_count > 1 and p["자동 제외 사유"] == "LAS SignedContract 문서 데이터":
+            p.update({"판별 대상 여부":"Y","자동 제외 사유":""})
+            print("SignedContract HYT00 여러 건: 자동 N 보류, 확인 필요 No",p["No"])
+        exceptions += bool(iter1_exception(p) and p["판별 대상 여부"] == "N")
+        unresolved += p["DB 조회 상태"]=="FAILED" and p["판별 대상 여부"]=="Y"
         auto_excluded += p["판별 대상 여부"] == "N"
         if p["DB 조회 상태"] == "SUCCESS":
             success += 1
@@ -142,7 +176,7 @@ def convert(folder, output):
     finally:
         if temp.exists():
             temp.unlink()
-    print(f"Saved: {output} / success={success} failed={expected-success} auto_excluded={auto_excluded} llm_candidates={expected-auto_excluded} values={vcount} / {time.monotonic()-started:.1f}s",flush=True)
+    print(f"Saved: {output} / success={success} failed={expected-success} auto_excluded={auto_excluded} exceptions={exceptions} unresolved={unresolved} llm_candidates={expected-auto_excluded} values={vcount} / {time.monotonic()-started:.1f}s",flush=True)
 
 def main():
     parser=argparse.ArgumentParser()
