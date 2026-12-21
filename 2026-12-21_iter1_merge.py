@@ -215,6 +215,15 @@ def merge_records(records, case_sensitive=False):
     priority_fields = ("Column 순서", "Column 설명", "Data Type")
     for key, rows in grouped.items():
         vote=votes.get(key[:2],{})
+        vote_scope="테이블"
+        if not vote.get("winner"):
+            # 다른 컬럼의 설명과 혼재하여 테이블 단위 투표가 기권된 경우,
+            # 동일 컬럼 내 원본별 1표로 과반수 확인.
+            local_votes,_=table_description_votes({key:rows})
+            local_vote=local_votes.get(key[:2],{})
+            if local_vote.get("winner"):
+                vote=local_vote
+                vote_scope="컬럼"
         majority_used=False
         # 값이 가장 많이 채워진 원본 행을 대표로 사용. 동률은 입력 순서.
         rep = max(range(len(rows)),key=lambda i:sum(bool(comparable(rows[i],f)) for f in priority_fields))
@@ -229,7 +238,9 @@ def merge_records(records, case_sensitive=False):
         scores = [sum(bool(comparable(r,f)) for f in priority_fields) for r in rows]
         high = max(scores)
         best = [i for i,score in enumerate(scores) if score==high]
-        authoritative = best[0] if high>0 and len(best)==1 else None
+        # 최고 작성 충실도 행이 여러 개여도 모두 같은 비공란 Table 설명이면 채택.
+        best_table_desc={comparable(rows[i],"Table 설명") for i in best}
+        authoritative = best[0] if high>0 and len(best_table_desc)==1 and "" not in best_table_desc else None
         for f in content_fields:
             present = [i for i in order if comparable(rows[i],f)!=""]
             if not present:
@@ -284,7 +295,7 @@ def merge_records(records, case_sensitive=False):
             reason = "서로 다른 비공란 작성값: 수동검토"
         else:
             clean.append(combined)
-            reason = ("Table 설명 원본 파일 과반수 채택" if majority_used else
+            reason = (f"Table 설명 {vote_scope} 단위 원본 파일 과반수 채택" if majority_used else
                       "작성 완료 행의 Table 설명 우선 채택" if auto_fields else
                       "공란 보완" if fill_fields else
                       "동일 내용 중복" if len(rows)>1 else "단일 행")
@@ -298,6 +309,7 @@ def merge_records(records, case_sensitive=False):
                         "자동해결컬럼":", ".join(auto_fields),
                         "작성충실도":scores[i],
                         "다수결채택": "Y" if majority_used else "",
+                        "다수결범위": vote_scope if majority_used else "",
                         "Table설명_과반수득표":f"{vote.get('count',0)}/{vote.get('total',0)}" if vote.get("winner") else "",
                         "다수결설명출처":(f"{vote['source']['원본파일']} / {vote['source']['원본시트']} / {vote['source']['원본행']}행" if majority_used else ""),
                         "충돌값_원문표기":"; ".join(f"{f}={repr(r[f])[:1000]}" for f in difference),
@@ -401,11 +413,11 @@ def main():
     # Second worksheet merges nonblank fields; unresolved keys are kept in conflict sheet.
     write_sheet(wb,"02_취합결과",FIELDS,clean)
     source_cols=["원본파일","원본시트","원본행"]
-    write_sheet(wb,"03_충돌검토",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],conflicts)
-    write_sheet(wb,"04_중복내역",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],duplicates)
+    write_sheet(wb,"03_충돌검토",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","다수결범위","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],conflicts)
+    write_sheet(wb,"04_중복내역",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","다수결범위","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],duplicates)
     write_sheet(wb,"05_입력오류",FIELDS+source_cols+["오류"],bad)
     write_sheet(wb,"06_파일별통계",["원본파일","원본시트","헤더행","읽은 행","Iteration 1 외(공란 포함)","Iteration 1","식별키 오류"],stats)
-    write_sheet(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],provenance)
+    write_sheet(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","다수결범위","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],provenance)
     write_sheet(wb,"08_시스템별수집",["시스템","ITER1 입력 고유 테이블 수","취합 완료 고유 테이블 수","취합 결과 없는 테이블 수","취합 컬럼 수"],sys_rows)
     write_sheet(wb,"09_Table설명투표",["Schema","Table","설명 비교값","득표","비공란 파일수","파일 내 충돌 기권","과반수","득표 원본파일"],vote_audit)
     made=False
