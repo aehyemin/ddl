@@ -169,6 +169,8 @@ def read_trial(book, sheet, header_row, source):
             invalid[key] = "누락"
         elif len(items) > 1:
             invalid[key] = "중복"
+        elif source[key].get("판별 대상 여부")=="N" and (items[0]["판별"]!="N" or items[0]["근거"]!="자동 제외: 샘플 기준 SQL NULL 또는 문자열 NULL 100% (LLM 미호출)"):
+            invalid[key] = "비정상값"
         elif items[0]["판별"] not in LABELS:
             invalid[key] = "공란" if not items[0]["판별"] else "비정상값"
         else:
@@ -272,6 +274,10 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
     summary = [
         ("원본 후보 수", m),
         ("실행 횟수", n),
+        ("NULL 100% 자동 제외 대상 수", sum(r.get("판별 대상 여부")=="N" for r in details)),
+        ("LLM 판별 대상 수", sum(r.get("판별 대상 여부")!="N" for r in details)),
+        ("LLM 대상 완전 일치율", (sum(r["완전일치"] for r in details if r.get("판별 대상 여부")!="N") /
+          sum(r.get("판별 대상 여부")!="N" for r in details)) if any(r.get("판별 대상 여부")!="N" for r in details) else None),
         ("모든 실행 판별이 동일한 대상 수", full_count),
         ("완전 일치율", full_count / m),
         ("평균 일치율", sum(r["일치율(전체실행)"] for r in details) / m),
@@ -302,13 +308,13 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
                          "완전 일치율", "평균 일치율", "색상 기준", "해석 주의",
                          "05_값확인필요", "별도 공통코드 정의후보"],
                 "내용": [
-                    "전체 반복 판별의 일치율 및 실행별 Y/N/보류 건수.",
+                    "전체 반복 판별의 일치율 및 실행별 Y/N/보류 건수. NULL 자동 제외는 N으로 기록하며 LLM 대상 완전 일치율은 별도 제공.",
                     "원본 후보 전체와 실행별 판별값 및 두 가지 종합 판별 결과.",
                     "DB 조회 성공 및 모든 시행 Y 또는 N 일치만 제외. DB 실패, 전체 시행 보류, 불일치, 누락·중복·공란·비정상값 및 원본 외 반환 포함.",
                     "검토 필요 원본 후보만 제공. AI 결과 없이 독립 판별하며 공통코드 여부와 검토비고를 직접 작성. 원본 외 반환은 3번 시트에서 확인.",
                     "유효 판별 중 가장 많이 나온 값. 동률은 Y/N 등으로 표시하며 유효값이 없으면 공란.",
                     "모든 실행이 유효하고 최빈값이 단일하며 Y/N 충돌이 없으면 최빈값, 그 외에는 보류.",
-                    "모든 실행에서 동일한 유효 판별을 받은 후보 수 / 전체 원본 후보 수.",
+                    "모든 실행에서 동일한 유효 판별을 받은 후보 수 / 전체 원본 후보 수(자동 제외 포함). LLM 대상 완전 일치율은 자동 제외를 분모와 분자에서 제외.",
                     "후보별 최빈값 횟수 / 전체 실행 횟수의 평균. 누락도 분모에 포함.",
                     "2번 시트: 연노랑은 검토 필요 행, 연빨강은 Y/N 충돌 또는 누락·중복·공란·비정상값 셀.",
                     "일치율은 반복 판별의 안정성을 나타내며 정확도를 보장하지 않음.",
@@ -571,6 +577,8 @@ def build_code_details(source_path, details, separator, manual_path):
         key=tuple(str(r[c]).strip() for c in KEY)
         # 기존 안정성 판정 기준을 변경하지 않는다: Y/Y/보류도 안정성 Y.
         # 수동 N/보류는 자동 Y보다 우선하여 제외한다.
+        if r.get("판별 대상 여부")=="N":
+            continue  # NULL 100% 자동 제외는 수동 Y로도 정의후보에 포함하지 않음.
         manual_decision=manual.get(key,"")
         auto=r["안정성기반판별"]=="Y"
         if (manual_decision or ("Y" if auto else ""))!="Y":
