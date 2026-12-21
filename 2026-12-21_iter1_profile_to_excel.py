@@ -1,7 +1,7 @@
 # 2026-12-16: DB Profiler JSONL 체크포인트 -> db_profiled.xlsx.
 # 사용: python 2026-12-16_profile_to_excel.py "실행폴더"
 # 필요: openpyxl. DB/LLM 연결 없음. 조회가 완료된 폴더만 변환.
-# 1 조회결과, 2 미존재컬럼(확인된 건), 3 Profile(체크포인트 전 행).
+# 1 Profile (판별용), 2 미존재컬럼. No는 원본 유지.
 # 결과는 폐쇄망의 승인된 경로에만 보관. 입력 및 기존 출력 덮어쓰기 금지.
 import argparse
 import hashlib
@@ -118,16 +118,14 @@ def convert(folder, output):
         raise ValueError("Blank source keys in excluded.json; review and rerun preparation")
     started = time.monotonic()
     wb = Workbook(write_only=True)
-    hws = wb.create_sheet("조회결과")
-    mws = wb.create_sheet("미존재컬럼")
     pws = wb.create_sheet("Profile")
-    pws.freeze_panes = mws.freeze_panes = hws.freeze_panes = "A2"
+    mws = wb.create_sheet("미존재컬럼")
+    pws.freeze_panes = mws.freeze_panes = "A2"
     basic = ["No","시스템","테이블","컬럼","Column 설명","데이터값","고유값 개수"]
-    append_safe(hws,basic)
     missing_headers = basic[:5] + ["제외 사유", "DB 조회 오류"]
     append_safe(mws, missing_headers)
     missing = 0
-    for sheet, widths in ((hws,[10,22,32,32,42,50,16]),(mws,[10,22,32,32,42,30,44])):
+    for sheet, widths in ((pws,[10,22,32,32,42,50,16]),(mws,[10,22,32,32,42,30,44])):
         for letter, width in zip("ABCDEFG", widths):
             sheet.column_dimensions[letter].width = width
     pheaders = None
@@ -168,14 +166,12 @@ def convert(folder, output):
             append_safe(mws, [p[h] for h in basic[:5]] + [p["자동 제외 사유"], p["DB 조회 오류"]])
             missing += 1
         else:
-            append_safe(hws,[p[h] for h in basic])
-        append_safe(pws,[p[h] for h in pheaders])
+            append_safe(pws,[p[h] for h in pheaders])
         vcount += len(groups)
         if i % 200 == 0 or i == expected:
             print(f"Excel rows: candidates {i}/{expected}, values {vcount}",flush=True)
-    hws.auto_filter.ref = f"A1:G{expected-missing+1}"
     mws.auto_filter.ref = f"A1:G{missing+1}"
-    pws.auto_filter.ref = f"A1:{__import__('openpyxl').utils.get_column_letter(len(pheaders))}{expected+1}"
+    pws.auto_filter.ref = f"A1:{__import__('openpyxl').utils.get_column_letter(len(pheaders))}{expected-missing+1}"
     output.parent.mkdir(parents=True,exist_ok=True)
     temp=output.with_name(output.stem+"_"+uuid4().hex[:8]+".tmp.xlsx")
     try:
@@ -188,7 +184,7 @@ def convert(folder, output):
     finally:
         if temp.exists():
             temp.unlink()
-    print(f"Saved: {output} / cleaned={expected-missing} missing_columns={missing} success={success} failed={expected-success} auto_excluded={auto_excluded} exceptions={exceptions} unresolved={unresolved} llm_candidates={expected-auto_excluded} values={vcount} / {time.monotonic()-started:.1f}s",flush=True)
+    print(f"Saved: {output} / cleaned={expected-missing} missing_columns={missing} success={success} failed={expected-success} auto_excluded={auto_excluded-missing} exceptions={exceptions-missing} unresolved={unresolved} llm_candidates={expected-auto_excluded} values={vcount} / {time.monotonic()-started:.1f}s",flush=True)
 
 def main():
     parser=argparse.ArgumentParser()

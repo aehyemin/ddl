@@ -14,7 +14,7 @@
 # No는 원본에 있는 경우 그대로 보존한다. 비교는 위 3개 식별 컬럼으로 수행.
 # 헤더: 기본 자동 감지(상위 30행), 필요하면 행 번호를 직접 지정한다.
 # 실행: python 2026-12-10_llm_consistency.py candidates.xlsx trials.xlsx
-# 기본 Profile 자동 선택. 옵션: --source-sheet 3 --source-header-row 3 --trial-header-row 1
+# 기본 Profile 자동 선택. 옵션: --source-sheet 1 --source-header-row 3 --trial-header-row 1
 #       --sheets Trial_1 Trial_2 Trial_3 Trial_4 Trial_5 --output report.xlsx
 # 필요 패키지: pandas, openpyxl. 인터넷/LLM 호출 불필요.
 # 출력: LLM_Consistency_Report.xlsx (평가요약, 전체판별결과, 검토필요대상, 수동검토)
@@ -482,6 +482,9 @@ def main():
         if p.exists():
             parser.error(f"출력 파일이 이미 있습니다: {p}. --output / --codes-output 으로 새 파일명을 지정하세요.")
     with pd.ExcelFile(args.source, engine="openpyxl") as book:
+        missing_count = None
+        if book.sheet_names[:2] == ["Profile", "미존재컬럼"]:
+            missing_count = len(book.parse("미존재컬럼", usecols=["No"], dtype=str, keep_default_na=False))
         if args.source_sheet is None:
             if "Profile" not in book.sheet_names:
                 parser.error("Profile 시트가 없습니다. 03 엑셀을 확인하세요.")
@@ -524,6 +527,8 @@ def main():
     with TemporaryDirectory(dir=args.output.resolve().parent) as report_dir, TemporaryDirectory(dir=codes_output.resolve().parent) as codes_dir:
         report_tmp = Path(report_dir) / "report.xlsx"
         codes_tmp = Path(codes_dir) / "codes.xlsx"
+        if missing_count is not None:
+            summary.loc[summary["지표"] == "SRM 원천 컬럼 미존재 제외", "값"] = missing_count
         write_report(report_tmp, summary, pd.DataFrame(stats), details, review, manual, matrix, pairs)
         write_code_outputs(report_tmp, codes_tmp, rows, issues, candidate_count, codes_output.name)
         created = []
