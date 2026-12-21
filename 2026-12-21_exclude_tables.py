@@ -1,6 +1,6 @@
 # Filter selected Excel data sheets by exact normalized (system/schema, table) pairs.
 # python 2026-12-21_exclude_tables.py "후보.xlsx" "수집제외목록.xlsx" --output "최종.xlsx"
-# Exclusion list has 시스템/테이블 (or Schema/Table) headers. No DB/LLM.
+# 관리 목록 3번 시트: 시스템/테이블명/수집 여부(대상, 제외). No DB/LLM.
 import argparse
 import re
 from collections import Counter, defaultdict
@@ -87,23 +87,63 @@ def key(system,table,case_sensitive,erp_as_sap):
     return sy,table if case_sensitive else table.casefold()
 
 def read_list(path,spec,header,case_sensitive,erp_as_sap):
+    # 관리 목록은 Schema가 아니라 시스템 헤더를 기준으로 하며, 수집 여부를 읽는다.
     wb=load_workbook(path,data_only=True)
     try:
-        ws,h,sc,tc=select_sheets(wb,[spec] if spec else None,header=header)[0]
+        spec=spec or "3"
+        if spec in wb.sheetnames:
+            ws=wb[spec]
+        elif spec.isdecimal() and 1<=int(spec)<=len(wb.worksheets):
+            ws=wb.worksheets[int(spec)-1]
+        else:
+            raise ValueError(f"대상/제외 목록 시트 없음: {spec}")
+        mapping=None
+        for h in [header] if header else range(1,min(10,ws.max_row)+1):
+            if h>ws.max_row: continue
+            heads=[norm_header(c.value) for c in ws[h]]
+            sc=[i for i,v in enumerate(heads,1) if v in {"시스템","시스템명","system","systemname"}]
+            tc=[i for i,v in enumerate(heads,1) if v in TABLE_HEADERS]
+            fc=[i for i,v in enumerate(heads,1) if v in {"수집여부"}]
+            if len(sc)==len(tc)==len(fc)==1:
+                mapping=(h,sc[0],tc[0],fc[0]);break
+        if mapping is None:
+            raise ValueError(f"{ws.title}: 시스템/테이블명/수집 여부 헤더 누락 또는 중복")
+        h,sc,tc,fc=mapping
         merges=list(ws.merged_cells.ranges)
         source=defaultdict(list)
+        errors=[]
         for i in range(h+1,ws.max_row+1):
             if all(blank(c.value) for c in ws[i]):
                 continue
-            system,table=(effective(ws,i,j,merges) for j in (sc,tc))
+            system,table,status=(effective(ws,i,j,merges) for j in (sc,tc,fc))
+            status=str(status or "").strip()
             try:
                 k=key(system,table,case_sensitive,erp_as_sap)
             except ValueError as e:
-                raise ValueError(f"제외 목록 {ws.title} {i}행: {e}") from e
-            source[k].append((system,table,i))
+                errors.append([system,table,i,status,str(e)])
+                continue
+            source[k].append((system,table,i,status))
         if not source:
-            raise ValueError("제외 목록에 유효한 테이블이 없습니다.")
-        return source
+            raise ValueError("대상/제외 목록에 유효한 테이블이 없습니다.")
+        exclusions={}
+        decisions=[]
+        stats=Counter()
+        for k,rows in source.items():
+            statuses={v[3] for v in rows if v[3]}
+            unknown=statuses-{"대상","제외"}
+            if unknown or {"대상","제외"}.issubset(statuses):
+                decision="검토 필요"
+            elif statuses=={"제외"}:
+                decision="제외"
+                exclusions[k]=rows
+            elif statuses=={"대상"}:
+                decision="대상"
+            else:
+                decision="미기입"
+            stats[decision]+=1
+            decisions.append([rows[0][0],rows[0][1],", ".join(str(v[2]) for v in rows),
+                              ", ".join(sorted(statuses)),decision,len(rows)])
+        return exclusions,decisions,errors,stats,len(source),sum(len(v)-1 for v in source.values())
     finally:
         wb.close()
 
@@ -216,7 +256,7 @@ def main():
     ap.add_argument("--audit",type=Path,help="별도 제외내역 파일명")
     ap.add_argument("--sheet",action="append",help="대상 시트명 또는 1부터 시작하는 번호. 여러 번 지정 가능")
     ap.add_argument("--all-sheets",action="store_true",help="시스템/테이블 헤더가 있는 모든 시트. 기존 요약 시트 제외")
-    ap.add_argument("--exclude-sheet",help="제외 목록 시트명/번호")
+    ap.add_argument("--exclude-sheet",default="3",help="대상/제외 목록 시트명/번호(기본 3)")
     ap.add_argument("--header-row",type=int,help="대상 헤더 행번호")
     ap.add_argument("--exclude-header-row",type=int,help="제외 목록 헤더 행번호")
     ap.add_argument("--case-sensitive",action="store_true")
@@ -233,11 +273,26 @@ def main():
     for p in (args.output,audit):
         if p.suffix.lower()!=".xlsx" or p.exists():
             ap.error(f"새 .xlsx 출력 파일명을 지정하세요: {p}")
-    exclusions=read_list(args.exclusion,args.exclude_sheet,args.exclude_header_row,args.case_sensitive,args.erp_as_sap)
+    exclusions, decisions, list_errors, list_stats, list_unique, list_duplicates=read_list(args.exclusion,args.exclude_sheet,args.exclude_header_row,args.case_sensitive,args.erp_as_sap)
     source=load_workbook(args.source,data_only=True)
     try:
         selected=select_sheets(source,args.sheet,args.all_sheets,args.header_row)
         out,log,n,t=filter_workbook(source,exclusions,selected,args.case_sensitive,args.erp_as_sap)
+        summary=log["01_제외요약"]
+        for label,value in [
+            ("관리 목록 고유 테이블",list_unique),
+            ("관리 목록 중복 초과 행",list_duplicates),
+            ("수집 대상 테이블",list_stats["대상"]),
+            ("수집 제외 테이블",list_stats["제외"]),
+            ("수집 여부 충돌/비정상(유지)",list_stats["검토 필요"]),
+            ("수집 여부 미기입(유지)",list_stats["미기입"]),
+            ("관리 목록 식별키 오류",len(list_errors)),
+            ("판정","검토 필요" if list_errors or list_stats["검토 필요"] or list_stats["미기입"] else "정상"),
+        ]: append_safe(summary,[label,value])
+        summary.auto_filter.ref=summary.dimensions
+        write_records(log,"06_관리목록판정",["시스템","테이블명","목록 행번호","수집 여부 원본값","판정","목록 행수"],decisions)
+        write_records(log,"07_관리목록키오류",["시스템","테이블명","목록 행번호","수집 여부","오류"],list_errors)
+        log._sheets.sort(key=lambda w:(not w.title[:2].isdigit(),w.title))
         created=[]
         try:
             save_verified(out,args.output,created)
@@ -250,6 +305,7 @@ def main():
     finally:
         source.close()
     print(f"완료: 제외 테이블 {t}개, 제외 행 {n}개 / {args.output} / {audit}")
+    print(f"관리 목록: 대상 {list_stats['대상']} / 제외 {list_stats['제외']} / 검토 {list_stats['검토 필요']} / 미기입 {list_stats['미기입']} / 키오류 {len(list_errors)}")
 
 if __name__=="__main__":
     main()
