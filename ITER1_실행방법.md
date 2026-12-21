@@ -24,16 +24,19 @@ python iter1_prepare.py "원본폴더" "수집목록.xlsx" --raw
 출력: 02_ITER1_조회대상.xlsx (첫 시트 조회대상 7개 열, 뒤에 수집대상 메타 및 수집제외 내역·통계).
 --raw 실행 시 01_ITER1_취합.xlsx도 같이 생성.
 
-## 2. Flow 1 + DB 결과 변환
+## 2. Flow 1 — DB 조회와 엑셀 변환
 
-기존 Read Excel -> iter1_db_profiler.py.
-Read Excel: 02_ITER1_조회대상.xlsx / Sheet Number 1 / Skip Classified OFF / Max Rows 10 테스트 후 0.
-DB Profiler: Sample Size=100, 기존 DB Connection String, 신규 ITER1 체크포인트 폴더. 동일 실행 폴더에 한해 Resume Directory 사용.
-조회 실패 재시도는 필요시 iter1_db_retry_profiler.py 사용 후 result 폴더를 지정.
-DB 길이: SQL Server max_length (nchar/nvarchar는 문자 수, 나머지는 바이트, -1은 MAX; text/ntext/image는 포인터 길이일 수 있음).
+1. Langflow에서 빈 Flow를 만들고 Custom Component 두 개를 추가합니다. 각각 코드 편집기에서 기존 내용을 전체 교체하고 빌드합니다.
+2. 첫 번째는 2026-12-21_iter1_read_excel.py (ITER1 Read Excel), 두 번째는 2026-12-21_iter1_db_profiler.py (DB Profiler)입니다. 기존 ITER0 DB Profiler가 있다면 코드를 교체합니다. Profile Read Excel은 Flow 2 전용입니다.
+3. ITER1 Read Excel의 Table 출력을 DB Profiler의 Source Table 입력에 연결합니다. DB Profiler에서 Saved Profile을 실행하면 됩니다. LLM과 Excel Writer는 연결하지 않습니다.
+4. Excel File에 02_ITER1_조회대상.xlsx를 업로드합니다. Sheet Number 1 (조회대상), Skip Classified OFF, Max Rows 10으로 테스트합니다. 전체 실행은 Max Rows 0입니다.
+5. DB Connection String은 기존 연결값, Sample Size 100, Query Timeout Seconds 30으로 설정합니다. Output Directory는 Langflow 실행 환경에서 쓰기 가능한 폴더를 지정하고 테스트와 전체 실행 폴더를 구분합니다. 최초 실행은 Resume Directory 공란입니다.
+6. Saved Profile에서 전체, 성공, 실패, 식별키 공란 제외를 확인합니다. 10행 테스트는 앞 10행만 검증합니다. DB 조회 시 LIMS_1.0은 LIMS, LIMS_2.0은 LIMS2로 변환하며 원본 시스템명은 유지합니다.
+7. 중단 후 이전 작업이 종료된 경우 같은 입력과 설정으로 Resume Directory에 manifest.json이 있는 실제 실행폴더를 지정합니다. 조회 실패 건은 별도 Custom Component인 2026-12-21_iter1_db_retry_profiler.py (DB Retry Profiler)에서 Profile Directory에 실행폴더를 지정하여 재시도합니다. 재시도한 경우 이후 단계에서 result 폴더를 사용합니다.
+8. 전체 실행이 끝나면 다음 명령을 터미널에서 실행합니다. Flow1실행폴더는 profiles.jsonl이 들어 있는 실제 경로로 교체합니다.
 
 ```bash
-python iter1_profile_to_excel.py "Flow1실행폴더" --output "ITER1_prepared/03_ITER1_DB_Profiled.xlsx"
+python 2026-12-21_iter1_profile_to_excel.py "Flow1실행폴더" --output "ITER1_prepared/03_ITER1_DB_Profiled.xlsx"
 ```
 
 1번 조회결과(사람 확인용 7열), 2번 Profile(판별용). SQL NULL + 문자열 NULL 100%는 자동 제외, 조회 실패/0행 유지. 전체 고유값 및 빈도는 profiles.jsonl에 보존. 체크포인트 폴더 삭제 금지.
