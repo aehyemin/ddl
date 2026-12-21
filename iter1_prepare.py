@@ -1,6 +1,6 @@
 # One command: reviewed merge -> exclude -> 7-column Flow 1 input.
 # Optional --raw: merge a folder of original files first. Stops on unresolved rows.
-import argparse, subprocess, sys
+import argparse, subprocess, sys, time
 from pathlib import Path
 from openpyxl import Workbook, load_workbook
 HERE=Path(__file__).resolve().parent
@@ -117,8 +117,9 @@ def read_list(path,spec,header,case_sensitive,erp_as_sap):
         merges=list(ws.merged_cells.ranges)
         source=defaultdict(list)
         errors=[]
-        for i in range(h+1,ws.max_row+1):
-            if all(blank(c.value) for c in ws[i]):
+        last_row,last_col=ws.max_row,ws.max_column
+        for i,cells in enumerate(ws.iter_rows(min_row=h+1,max_row=last_row,max_col=last_col),h+1):
+            if all(blank(c.value) for c in cells):
                 continue
             system,table,status=(effective(ws,i,j,merges) for j in (sc,tc,fc))
             status=str(status or "").strip()
@@ -192,8 +193,10 @@ def filter_workbook(wb,exclusions,selected,case_sensitive,erp_as_sap):
         merges=list(src.merged_cells.ranges)
         before=removed=kept=bad=0
         tables_before=set(); tables_after=set(); tables_removed=set()
-        for i in range(h+1,src.max_row+1):
-            cells=list(src[i])
+        last_row,last_col=src.max_row,src.max_column
+        for i,cells in enumerate(src.iter_rows(min_row=h+1,max_row=last_row,max_col=last_col),h+1):
+            if (i-h)%2000==0 or i==last_row:
+                print(f"수집제외 비교: {i-h}/{last_row-h}행",flush=True)
             if all(blank(c.value) for c in cells):
                 continue
             values=[c.value for c in cells]; formats=[c.number_format for c in cells]
@@ -241,7 +244,9 @@ def filter_workbook(wb,exclusions,selected,case_sensitive,erp_as_sap):
 
 
 def build_exclusion_books(source_path, source_sheet, exclusion_path, header, erp_as_sap):
+    print("수집목록 읽는 중...",flush=True)
     exclusions, decisions, errors, stats, unique, duplicate=read_list(exclusion_path,"3",header,False,erp_as_sap)
+    print("취합 엑셀 읽는 중...",flush=True)
     source=load_workbook(source_path,data_only=True)
     try:
         selected=select_sheets(source,[source_sheet],False,1)
@@ -276,6 +281,7 @@ def main():
     ap.add_argument("--erp-as-sap",action="store_true")
     ap.add_argument("--exclude-header-row",type=int)
     a=ap.parse_args()
+    started=time.monotonic()
     out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     src=a.source.resolve()
     if not a.exclusion.is_file(): raise ValueError("Exclusion workbook missing")
@@ -321,12 +327,16 @@ def main():
         decision_rows=list(aw["06_관리목록판정"].values)
         blocked=any(r[4] in ("검토 필요","미기입") for r in decision_rows[1:]) or aw["07_관리목록키오류"].max_row>1 or aw["04_키오류"].max_row>1
         def append_safe(sheet, values):
-            sheet.append(list(values))
-            for cell in sheet[sheet.max_row]:
-                if isinstance(cell.value,str): cell.data_type="s"
+            values=list(values)
+            sheet.append(values)
+            row_index=sheet._current_row
+            for j,value in enumerate(values,1):
+                if isinstance(value,str): sheet.cell(row_index,j).data_type="s"
         def copy_sheet(source, title=None):
             dest=dst.create_sheet(title or source.title)
-            for row in source.values: append_safe(dest,row)
+            for i,row in enumerate(source.values,1):
+                append_safe(dest,row)
+                if i%5000==0: print(f"시트 {dest.title}: {i}행 복사",flush=True)
             dest.freeze_panes="A2";dest.auto_filter.ref=dest.dimensions
         if blocked:
             ws.title="검토중단"
@@ -335,7 +345,8 @@ def main():
             ws.title="조회대상";ws.append(HEADERS)
             rows=iter(wb[source_sheet].values);h=list(next(rows));ix=[h.index(k) for k in ("Schema","Table","Column","Column 설명")]
             seen=set()
-            for row in rows:
+            for i,row in enumerate(rows,1):
+                if i%2000==0: print(f"조회대상 생성: {i}행",flush=True)
                 values=[str(row[i]).strip() if row[i] is not None else "" for i in ix]
                 key=tuple(v.casefold() for v in values[:3])
                 if not all(key) or key in seen: raise ValueError("Blank/duplicate source key")
@@ -348,6 +359,7 @@ def main():
                 ws.freeze_panes="A2";ws.auto_filter.ref=ws.dimensions
         copy_sheet(wb[source_sheet], "02_취합결과")
         for sh in aw.worksheets: copy_sheet(sh)
+        print("최종 엑셀 저장 중...",flush=True)
         made=False
         try:
             with target.open("xb") as fp:
@@ -361,5 +373,5 @@ def main():
             raise
     finally: aw.close();wb.close();dst.close()
     if blocked: raise ValueError(f"Exclusion list needs review: {target}. Fix and use a new output directory.")
-    print(f"Ready: {target} / {len(seen)} columns")
+    print(f"Ready: {target} / {len(seen)} columns / {time.monotonic()-started:.1f}s",flush=True)
 if __name__=="__main__": main()
