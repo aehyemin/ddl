@@ -275,6 +275,26 @@ def main():
         ("중복 초과 행",len(records)-unique), ("취합 완료 후보",len(clean)),
         ("내용 충돌 후보(채택 포함)",conflict_count), ("최신 행 미확정 후보",unresolved),
     ]
+    # 고유 테이블 수는 DB 수집 성공 수가 아니라 메타데이터 취합 기준.
+    def sys_key(value):
+        v=str(value).strip()
+        return v if args.case_sensitive else v.casefold()
+    system_stats={}
+    for r in records:
+        k=sys_key(r["Schema"])
+        item=system_stats.setdefault(k,{"시스템":str(r["Schema"]).strip(),"입력 테이블":set(),"취합 테이블":set(),"취합 컬럼 수":0})
+        item["입력 테이블"].add(sys_key(r["Table"]))
+    for r in clean:
+        item=system_stats[sys_key(r["Schema"])]
+        item["취합 테이블"].add(sys_key(r["Table"]))
+        item["취합 컬럼 수"]+=1
+    sys_rows=[{"시스템":i["시스템"],"ITER1 입력 고유 테이블 수":len(i["입력 테이블"]),
+               "취합 완료 고유 테이블 수":len(i["취합 테이블"]),
+               "취합 결과 없는 테이블 수":len(i["입력 테이블"]-i["취합 테이블"]),
+               "취합 컬럼 수":i["취합 컬럼 수"]} for k,i in sorted(system_stats.items())]
+    metrics.extend([("ITER1 입력 시스템 수",len(sys_rows)),
+                    ("ITER1 입력 고유 테이블 수",sum(i["ITER1 입력 고유 테이블 수"] for i in sys_rows)),
+                    ("취합 완료 고유 테이블 수",sum(i["취합 완료 고유 테이블 수"] for i in sys_rows))])
     wb=Workbook(); wb.remove(wb.active)
     summary=write_sheet(wb,"01_취합요약",["항목","값"],[{"항목":k,"값":v} for k,v in metrics])
     # Second worksheet uses one selected latest row per key; unresolved rows are kept in conflict sheet.
@@ -285,6 +305,7 @@ def main():
     write_sheet(wb,"05_입력오류",FIELDS+source_cols+["오류"],bad)
     write_sheet(wb,"06_파일별통계",["원본파일","원본시트","헤더행","읽은 행","Iteration 1 외(공란 포함)","Iteration 1","식별키 오류"],stats)
     write_sheet(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼"],provenance)
+    write_sheet(wb,"08_시스템별수집",["시스템","ITER1 입력 고유 테이블 수","취합 완료 고유 테이블 수","취합 결과 없는 테이블 수","취합 컬럼 수"],sys_rows)
     made=False
     try:
         with args.output.open("xb") as f:
