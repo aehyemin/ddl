@@ -115,7 +115,7 @@ def parse_file(path, sheet_num, header_row, iteration_column):
                 stats["Iteration 1 외(공란 포함)"] += 1
                 continue
             stats["Iteration 1"] += 1
-            record = {**values, "원본파일": path.name, "원본시트": ws.title, "원본행": i}
+            record = {**values, "원본파일": path.name, "원본경로":str(path.resolve()), "원본시트": ws.title, "원본행": i}
             if any(blank(values[f]) for f in KEYS):
                 stats["식별키 오류"] += 1
                 bad.append({**record, "오류":"Schema/Table/Column 공란"})
@@ -162,6 +162,42 @@ def comparable(r, f):
             return dt.isoformat()
     return equal_value(v)
 
+def table_description_votes(grouped):
+    # 테이블별 실제 원본 파일 1개당 최대 1표. 파일 내 설명 충돌은 기권하되 분모에는 포함.
+    tables = defaultdict(lambda: defaultdict(dict))
+    for key,rows in grouped.items():
+        for r in rows:
+            value=comparable(r,"Table 설명")
+            if value:
+                file_id=r.get("원본경로",r["원본파일"])
+                tables[key[:2]][file_id].setdefault(value,r)
+    results, audit = {}, []
+    for key,files in tables.items():
+        tally=Counter()
+        sources=defaultdict(list)
+        all_values=set()
+        for path,values in files.items():
+            all_values.update(values)
+            if len(values)==1:
+                value, r=next(iter(values.items()))
+                tally[value]+=1
+                sources[value].append(r)
+        total=len(files)
+        abstain=sum(len(values)!=1 for values in files.values())
+        winner,count=tally.most_common(1)[0] if tally else ("",0)
+        majority = bool(winner and count*2>total)
+        result={"winner":winner if majority else "", "count":count if majority else 0,
+                "total":total,"abstain":abstain,
+                "source":sources[winner][0] if majority else None}
+        results[key]=result
+        if len(all_values)>1:
+            for value in sorted(all_values):
+                audit.append({"Schema":key[0],"Table":key[1],"설명 비교값":value,
+                              "득표":tally[value],"비공란 파일수":total,"파일 내 충돌 기권":abstain,
+                              "과반수": "Y" if majority and winner==value else "N",
+                              "득표 원본파일":", ".join(r["원본파일"] for r in sources[value])})
+    return results,audit
+
 def merge_records(records, case_sensitive=False):
     # DB Create/Modify Date는 담당자 작성일이 아니므로 내용 비교 및 채택 기준에서 제외.
     grouped = defaultdict(list)
@@ -170,13 +206,16 @@ def merge_records(records, case_sensitive=False):
         if not case_sensitive:
             key = tuple(v.casefold() for v in key)
         grouped[key].append(r)
+    votes, vote_audit = table_description_votes(grouped)
     clean, conflicts, duplicates, provenance = [], [], [], []
-    conflict_keys = unresolved = supplemented = date_keys = resolved_table_desc = 0
+    conflict_keys = unresolved = supplemented = date_keys = resolved_table_desc = majority_resolved = 0
     date_fields = ("Create Date", "Modifiy Date")
     content_fields = [f for f in FIELDS if f not in (*KEYS,"Iteration",*date_fields)]
     # 작성 충실도는 Data Type까지의 컬럼 단위 작성정보만 비교. 뒤의 선택/타입별 메타정보는 점수에서 제외.
     priority_fields = ("Column 순서", "Column 설명", "Data Type")
-    for rows in grouped.values():
+    for key, rows in grouped.items():
+        vote=votes.get(key[:2],{})
+        majority_used=False
         # 값이 가장 많이 채워진 원본 행을 대표로 사용. 동률은 입력 순서.
         rep = max(range(len(rows)),key=lambda i:sum(bool(comparable(rows[i],f)) for f in priority_fields))
         order = [rep]+[i for i in range(len(rows)) if i!=rep]
@@ -203,6 +242,17 @@ def merge_records(records, case_sensitive=False):
                     used[authoritative].append(f)
                     auto_fields.append(f)
                     continue
+                if f == "Table 설명" and vote.get("winner"):
+                    chosen = next((i for i in present if comparable(rows[i],f)==vote["winner"]),None)
+                    if chosen is not None:
+                        combined[f]=rows[chosen][f]
+                        used[chosen].append(f)
+                    else:
+                        # Table 설명은 테이블 수준 속성. 과반수 원본의 실제 값과 위치를 기록.
+                        combined[f]=vote["source"][f]
+                    majority_used=True
+                    auto_fields.append(f)
+                    continue
                 unresolved_fields.append(f)
                 combined[f] = None
                 continue
@@ -227,12 +277,15 @@ def merge_records(records, case_sensitive=False):
             conflict_keys += 1
         if auto_fields:
             resolved_table_desc += 1
+        if majority_used:
+            majority_resolved += 1
         if unresolved_fields:
             unresolved += 1
             reason = "서로 다른 비공란 작성값: 수동검토"
         else:
             clean.append(combined)
-            reason = ("작성 완료 행의 Table 설명 우선 채택" if auto_fields else
+            reason = ("Table 설명 원본 파일 과반수 채택" if majority_used else
+                      "작성 완료 행의 Table 설명 우선 채택" if auto_fields else
                       "공란 보완" if fill_fields else
                       "동일 내용 중복" if len(rows)>1 else "단일 행")
         if fill_fields:
@@ -244,6 +297,9 @@ def merge_records(records, case_sensitive=False):
                         "미확정컬럼":", ".join(unresolved_fields),
                         "자동해결컬럼":", ".join(auto_fields),
                         "작성충실도":scores[i],
+                        "다수결채택": "Y" if majority_used else "",
+                        "Table설명_과반수득표":f"{vote.get('count',0)}/{vote.get('total',0)}" if vote.get("winner") else "",
+                        "다수결설명출처":(f"{vote['source']['원본파일']} / {vote['source']['원본시트']} / {vote['source']['원본행']}행" if majority_used else ""),
                         "충돌값_원문표기":"; ".join(f"{f}={repr(r[f])[:1000]}" for f in difference),
                         "충돌값_비교표기":"; ".join(f"{f}={repr(comparable(r,f))[:1000]}" for f in difference),
                         "공란보완컬럼":", ".join(fill_fields),
@@ -256,7 +312,7 @@ def merge_records(records, case_sensitive=False):
                 duplicates.append({**r,**tracking})
             if difference:
                 conflicts.append({**r,**tracking})
-    return clean, conflicts, duplicates, provenance, len(grouped), conflict_keys, unresolved, supplemented, date_keys, resolved_table_desc
+    return clean, conflicts, duplicates, provenance, len(grouped), conflict_keys, unresolved, supplemented, date_keys, resolved_table_desc, majority_resolved, vote_audit
 
 
 def write_sheet(wb, title, headers, records):
@@ -311,14 +367,14 @@ def main():
             raise ValueError(f"{p.name}: {e}") from e
         records.extend(v); bad.extend(b); stats.append(s)
         print(f"{p.name}: Iteration 1 {s['Iteration 1']}행 / 키오류 {len(b)}행")
-    clean, conflicts, duplicates, provenance, unique, conflict_count, unresolved, supplemented, date_keys, resolved_table_desc = merge_records(records,args.case_sensitive)
+    clean, conflicts, duplicates, provenance, unique, conflict_count, unresolved, supplemented, date_keys, resolved_table_desc, majority_resolved, vote_audit = merge_records(records,args.case_sensitive)
     metrics = [
         ("입력 파일 수",len(paths)), ("읽은 행",sum(s["읽은 행"] for s in stats)),
         ("Iteration 1 외(공란 포함)",sum(s["Iteration 1 외(공란 포함)"] for s in stats)),
         ("Iteration 1",len(records)+len(bad)), ("식별키 오류 행",len(bad)),
         ("유효 원본 행",len(records)), ("고유 후보 수",unique),
         ("중복 초과 행",len(records)-unique), ("취합 완료 후보",len(clean)),
-        ("공란 보완 후보",supplemented), ("비공란 내용 충돌 후보(채택 포함)",conflict_count), ("작성값 미확정 후보",unresolved), ("작성 완료 행 Table 설명 채택 후보",resolved_table_desc), ("DB 날짜 차이 후보(검토 제외)",date_keys),
+        ("공란 보완 후보",supplemented), ("비공란 내용 충돌 후보(채택 포함)",conflict_count), ("작성값 미확정 후보",unresolved), ("Table 설명 자동 채택 후보(전체)",resolved_table_desc), ("Table 설명 다수결 채택 후보",majority_resolved), ("작성 충실도 기준 Table 설명 채택 후보",resolved_table_desc-majority_resolved), ("DB 날짜 차이 후보(검토 제외)",date_keys),
     ]
     # 고유 테이블 수는 DB 수집 성공 수가 아니라 메타데이터 취합 기준.
     def sys_key(value):
@@ -345,12 +401,13 @@ def main():
     # Second worksheet merges nonblank fields; unresolved keys are kept in conflict sheet.
     write_sheet(wb,"02_취합결과",FIELDS,clean)
     source_cols=["원본파일","원본시트","원본행"]
-    write_sheet(wb,"03_충돌검토",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],conflicts)
-    write_sheet(wb,"04_중복내역",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],duplicates)
+    write_sheet(wb,"03_충돌검토",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],conflicts)
+    write_sheet(wb,"04_중복내역",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],duplicates)
     write_sheet(wb,"05_입력오류",FIELDS+source_cols+["오류"],bad)
     write_sheet(wb,"06_파일별통계",["원본파일","원본시트","헤더행","읽은 행","Iteration 1 외(공란 포함)","Iteration 1","식별키 오류"],stats)
-    write_sheet(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],provenance)
+    write_sheet(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],provenance)
     write_sheet(wb,"08_시스템별수집",["시스템","ITER1 입력 고유 테이블 수","취합 완료 고유 테이블 수","취합 결과 없는 테이블 수","취합 컬럼 수"],sys_rows)
+    write_sheet(wb,"09_Table설명투표",["Schema","Table","설명 비교값","득표","비공란 파일수","파일 내 충돌 기권","과반수","득표 원본파일"],vote_audit)
     made=False
     try:
         with args.output.open("xb") as f:
