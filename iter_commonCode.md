@@ -6,7 +6,7 @@
 
 1. 마지막 조회 또는 재조회가 끝난 폴더에서 manifest.json, profiles.jsonl, excluded.json을 확인한다. 아래 명령의 FLOW1_RESULT를 이 폴더 경로로 바꾼다. DB 재조회는 생략한다.
 2. 기존 03 파일은 보관하고 새 폴더에 생성한다. 이전 2시트 파일은 새 Reader에서 받지 않는다.
-3. Flow 2에서 Reader 코드를 2026-12-21_iter1_profile_read_excel.py로 교체한다. 기존 Iter1 Builder, Runner, Merger, Exporter는 계속 사용할 수 있다. 이전 배치와 입력 구성이 달라지므로 새 실행에는 새 체크포인트 폴더를 지정한다.
+3. Flow 2에서 Reader 코드를 2026-12-21_iter1_profile_read_excel.py로 교체한다. 최신 Builder, Runner, Merger 및 판별 지침을 같이 적용한다. 기존 Iter1 Exporter는 그대로 사용한다. 이전 배치와 입력 구성이 달라지므로 새 실행에는 새 체크포인트 폴더를 지정한다.
 4. 보고서는 최신 2026-12-21_iter1_report.py를 사용한다. 03과 동일한 Flow 1 체크포인트를 지정한다.
 
 ```bash
@@ -74,6 +74,17 @@ python 2026-12-21_iter1_prepare.py "ITER1_prepared/01_ITER1_취합.xlsx" "수집
 5. Merger.Table → Exporter.Source Table
 
 Builder의 자동 제외 배치 건수는 모두 0이어야 한다. 전체 실행 후 04_ITER1_판별결과.xlsx에서 Trial_1, Trial_2, Trial_3 각각의 No 집합과 건수가 03의 1번 시트와 같은지 확인한다. 보류대상과 오류대상은 참고 목록이다. 재판별한 결과는 해당 Trial 시트에 반영한다. 테스트 10건 결과와 전체 03을 섞어 보고서를 만들지 않는다.
+
+### Flow 2 업데이트와 실패 복구
+
+이미 3시트 형식으로 03을 만들었다면 입력 최적화와 재시도 기능을 적용하기 위해 DB를 조회하거나 03을 다시 만들 필요가 없다. 아래 세 컴포넌트의 코드를 교체하고 빌드한 뒤 Runner의 Instruction에 최신 iter1_판별지침.md 본문을 붙여 넣는다.
+
+- Builder는 LLM 요청에서 DB 조회 상태를 빼고 JSON 공백을 줄인다. 상위값은 배열로 보낸다. 모든 유효값이 상위값에 잘림 없이 포함된 경우에만 중복 데이터값을 생략한다. 그 외에는 최대 2,000자를 유지한다. 원본과 Merger 입력은 바뀌지 않는다.
+- Merger는 Input Column 기본값이 data다. 기존 노드에 text_input이 남아 있으면 data로 바꾼다.
+- Runner는 Max Retries 2로 최초 호출 후 5초, 15초를 기다려 최대 두 번 더 호출한다. 연결 오류, 빈 응답, JSON 형식 오류, No 불일치, 판별값 또는 근거 오류가 대상이다. 한 행의 형식이 잘못돼도 배치 전체를 재시도한다. 정상 보류는 유효한 결과다.
+- Consecutive Failure Limit 기본값은 10이다. 재시도까지 소진한 배치가 연속으로 한도에 도달하면 신규 배치 투입을 멈추고 실행 중인 건을 저장한 뒤 중단한다. 한도 미만의 실패는 04 오류대상에서 확인한다.
+- 장애 해소 후 동일 입력, 지침, Model Tag, Checkpoint Directory로 다시 실행하면 성공한 배치를 재사용하고 실패 및 미완료 배치만 호출한다. 응답 기록은 누적되므로 로그 행 수를 완료 배치 수로 해석하지 않는다. 기존 04가 있으면 Exporter의 Output Directory만 새 폴더로 변경한다.
+- 입력이나 지침을 바꾸면 새 체크포인트가 생성된다. 모델 또는 설정을 변경하면 Model Tag에도 반영한다. 기존 버전의 Runner로 새 체크포인트를 열지 않는다.
 
 ## 05 판별 보고서와 06 정의 후보 생성
 

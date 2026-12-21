@@ -2,10 +2,10 @@
 # 목적: 기존 Batch Run 포트 연결 문제를 우회하고 기존 Merger와 호환되는 Table 반환.
 # 입력: Profile Batch Builder.Table -> Table, Language Model.Language Model -> Language Model.
 # 출력: Table -> Batch Result Merger.Batch Results.
-# Column Name=data, Instruction=2026-12-16 공통코드 판별 지침 전체.
+# Column Name=data, Instruction=iter1_판별지침.md 전체.
 # 기존 Merger용 model_response, batch_index 및 원본 data/trial/batch/row_count 유지.
 # Concurrency 기본 2. 모델 클라이언트의 동시 호출 호환성 문제 발생 시 1로 변경.
-# 오류 배치도 보존하고 Merger에서 검증오류로 처리. 자동 재시도 없음. 배치별 체크포인트 및 자동 재개 지원.
+# 오류 배치도 보존하고 Merger에서 검증오류로 처리. 기술적 실패만 재시도한다. 배치별 체크포인트 및 자동 재개 지원.
 # 동일 입력/프롬프트/Model Tag/모델 설정은 같은 폴더 사용. 모델 변경 시 Model Tag 변경.
 # runner.lock 삭제 금지. 승인된 내부 경로에 모델 응답 저장.
 # 승인된 내부 모델만 사용. 데이터/프롬프트/연결정보를 로그에 기록하지 않음.
@@ -15,7 +15,7 @@ import os
 import hashlib
 from pathlib import Path
 from contextlib import contextmanager
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from contextvars import copy_context
 import pandas as pd
 from lfx.custom import Component
@@ -73,6 +73,26 @@ def iter1_exception(row):
     return ""
 
 
+def validate_response(body, inputs):
+    text = body.strip()
+    if text.startswith("```") and text.endswith("```") and "\n" in text:
+        text = text.split("\n", 1)[1][:-3].strip()
+    rows = json.loads(text)
+    if not isinstance(rows, list) or len(rows) != len(inputs):
+        raise ValueError("Incorrect row count")
+    remaining = {str(r["No"]).strip() for r in inputs}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"No", "공통코드 여부", "판별근거"}:
+            raise ValueError("Invalid fields")
+        key = str(row["No"]).strip()
+        if type(row["No"]) not in (int, float, str) or key not in remaining:
+            raise ValueError("Unexpected or duplicate No")
+        remaining.remove(key)
+        if (not isinstance(row["공통코드 여부"], str) or row["공통코드 여부"].strip() not in ("Y", "N", "보류")
+                or not isinstance(row["판별근거"], str) or not row["판별근거"].strip()):
+            raise ValueError("Invalid classification or reason")
+
+
 class CustomBatchRunner(Component):
     display_name = "Custom Batch Runner"
     description = "Run LLM batches with compatible DataFrame output"
@@ -84,6 +104,8 @@ class CustomBatchRunner(Component):
         StrInput(name="column_name", display_name="Column Name", value="data"),
         MultilineInput(name="instruction", display_name="Instruction", required=True),
         IntInput(name="concurrency", display_name="Concurrency", value=2),
+        IntInput(name="max_retries", display_name="Max Retries", value=2),
+        IntInput(name="failure_limit", display_name="Consecutive Failure Limit", value=10),
         StrInput(name="checkpoint_directory", display_name="Checkpoint Directory", value="./judge_checkpoints"),
         StrInput(name="model_tag", display_name="Model Tag", required=True),
     ]
@@ -102,6 +124,9 @@ class CustomBatchRunner(Component):
         workers = int(self.concurrency)
         if not 1 <= workers <= 10:
             raise ValueError("Concurrency must be 1..10")
+        retries = int(self.max_retries)
+        if retries < 0 or int(self.failure_limit) < 1:
+            raise ValueError("Max Retries >= 0 and Consecutive Failure Limit >= 1 required")
         instruction = str(self.instruction or "").strip()
         if not instruction:
             raise ValueError("Instruction is empty")
@@ -120,7 +145,7 @@ class CustomBatchRunner(Component):
         folder.mkdir(exist_ok=True)
         self.log('Checkpoint folder: ' + str(folder))
 
-        def call(i, row):
+        def attempt(i, row):
             t = time.monotonic()
             result = {**row, "batch_index": i, "model_response": "", "runner_error": ""}
             try:
@@ -175,12 +200,25 @@ class CustomBatchRunner(Component):
                     body = "".join(parts)
                 if not isinstance(body, str) or not body.strip():
                     raise ValueError("Empty or unsupported model response")
+                validate_response(body, parsed)
                 result["model_response"] = body
             except Exception as exc:
                 result["runner_error"] = type(exc).__name__
                 # 빈 응답을 기존 Merger가 오류로 기록한다. 임의 Y/N 생성 금지.
                 result["model_response"] = ""
             result["runner_ms"] = round((time.monotonic()-t)*1000,3)
+            return result
+
+        def call(i, row):
+            started_batch = time.monotonic()
+            for n in range(retries + 1):
+                if n:
+                    time.sleep(5 if n == 1 else 15)
+                result = attempt(i, row)
+                if not result["runner_error"] or row.get("mode", "LLM") != "LLM":
+                    break
+            result["attempts"] = n + 1
+            result["runner_ms"] = round(1000 * (time.monotonic() - started_batch), 3)
             return result
 
         with worker_lock(folder / "runner.lock"):
@@ -203,13 +241,20 @@ class CustomBatchRunner(Component):
                     break
                 item = json.loads(raw)
                 i = item["batch_index"]
-                if type(i) is not int or not 0 <= i < len(rows) or ordered[i] is not None:
+                if type(i) is not int or not 0 <= i < len(rows) or (ordered[i] is not None and not ordered[i]["runner_error"]):
                     raise ValueError("Checkpoint index invalid or duplicate")
                 if any(item.get(k) != v for k,v in rows[i].items()):
                     raise ValueError("Checkpoint input mismatch")
                 if not isinstance(item.get("model_response"),str) or not isinstance(item.get("runner_error"),str):
                     raise ValueError("Checkpoint response invalid")
+                if not item["runner_error"] and rows[i].get("mode", "LLM") == "LLM":
+                    try:
+                        validate_response(item["model_response"], json.loads(rows[i][self.column_name]))
+                    except (ValueError, TypeError, KeyError):
+                        item["runner_error"] = "InvalidCheckpointResponse"
                 ordered[i] = item
+            # Append-only journal. Only an unsuccessful entry may be superseded.
+            ordered = [r if r and not r["runner_error"] else None for r in ordered]
             done = sum(x is not None for x in ordered)
             failed = sum(bool(x["runner_error"]) for x in ordered if x is not None)
             resumed = done
@@ -219,22 +264,38 @@ class CustomBatchRunner(Component):
                     lf.flush()
                     self.log(msg)
                 log(f"START batches={len(rows)} LLM={sum(r.get('mode','LLM')=='LLM' for r in rows)} AUTO_NULL={sum(r.get('mode')=='AUTO_NULL' for r in rows)} resume={done} concurrency={workers}")
-                remaining = [(i,row) for i,row in enumerate(rows) if ordered[i] is None]
-                if remaining:
-                    # Only the coordinator writes checkpoints; completion order can differ.
-                    with ThreadPoolExecutor(max_workers=min(workers,len(remaining))) as pool:
-                        futures = {pool.submit(copy_context().run,call,i,row): i for i,row in remaining}
-                        for future in as_completed(futures):
-                            i = futures[future]
+                pending = iter((i, row) for i, row in enumerate(rows) if ordered[i] is None)
+                streak = 0
+                stopped = False
+                limit = int(self.failure_limit)
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    active = set()
+                    while True:
+                        while not stopped and len(active) < workers:
+                            job = next(pending, None)
+                            if job is None:
+                                break
+                            active.add(pool.submit(copy_context().run, call, *job))
+                        if not active:
+                            break
+                        finished, active = wait(active, return_when=FIRST_COMPLETED)
+                        for future in finished:
                             item = future.result()
-                            fp.write((json.dumps(item,ensure_ascii=False,allow_nan=False,default=str)+"\n").encode("utf-8"))
+                            i = item["batch_index"]
+                            fp.write((json.dumps(item, ensure_ascii=False, allow_nan=False, default=str)+"\n").encode("utf-8"))
                             fp.flush()
                             os.fsync(fp.fileno())
                             ordered[i] = item
                             done += 1
                             failed += bool(item["runner_error"])
+                            streak = streak + 1 if item["runner_error"] else 0
+                            stopped = stopped or streak >= limit
                             eta = (time.monotonic()-started)/(done-resumed)*(len(rows)-done)
-                            log(f"batch {i+1}/{len(rows)} completed={done} failed={failed} ms={item['runner_ms']} eta_s={eta:.0f} status={'FAILED '+item['runner_error'] if item['runner_error'] else 'SUCCESS'}")
+                            status = item["runner_error"] or "SUCCESS"
+                            log(f"batch {i+1}/{len(rows)} completed={done} failed={failed} attempts={item['attempts']} ms={item['runner_ms']} eta_s={eta:.0f} status={status}")
+                if stopped:
+                    log(f"STOP consecutive failures reached {limit}, saved={done}, failed={failed}")
+                    raise RuntimeError("Repeated batch failures. Check model and resume with the same checkpoint.")
                 self.status = f"{done} batches / {failed} failed / {time.monotonic()-started:.1f}s"
                 log("END " + self.status)
         return DataFrame(ordered)

@@ -1,12 +1,12 @@
-# 2026-12-16: Profile 시트 전용. 기본 배치 20, Trial 3. 원본 소스는 Merger에 별도 연결.
+# 2026-12-21: LLM 판별 대상 시트 전용. 기본 배치 20, Trial 3. 원본 소스는 Merger에 별도 연결.
 # =============================================================================
 # 목적: 원본 후보 Table을 일정 크기로 분할하고 반복 판별 요청을 생성한다.
-# 입력: Read Excel의 Table, Batch Size(기본 100), Trial Count(기본 5).
+# 입력: Read Excel의 Table, Batch Size(기본 20), Trial Count(기본 3).
 # 출력: trial, batch, row_count, data(JSON 배열 문자열) 컬럼을 갖는 Table.
 # 사용법: Langflow Custom Component 코드 편집창에 전체 코드를 붙여 넣는다.
 # 연결: Read Excel -> Batch Builder -> Batch Run의 Table 입력.
 #       Batch Run의 Column Name은 data로 설정한다.
-# 예시: 3000행 / 100개씩 / 5회 = 150개 모델 요청용 행.
+# 예시: 3000행 / 20개씩 / 3회 = 450개 모델 요청용 행.
 # 주의: 이 컴포넌트는 AI 호출이나 병렬 처리 자체를 수행하지 않는다.
 #       실제 동시 실행 수는 Batch Run 및 모델 서버 설정에 따른다.
 #       결과 통합 시 trial과 batch 식별자를 보존해야 한다.
@@ -40,6 +40,36 @@ def iter1_exception(row):
     if system in ("SFDC", "CRM") and table == "CONTENTVERSION" and column == "VERSIONDATA":
         return "SFDC ContentVersion.VersionData 파일 데이터"
     return ""
+
+
+def model_record(record):
+    # Flow 2 원본은 수정하지 않는다. 상위값의 완전성을 확인할 때만 중복을 제거한다.
+    item = record.copy()
+    if item.pop("DB 조회 상태") != "SUCCESS":
+        raise ValueError("LLM 입력에 조회 실패 행이 있습니다.")
+    display = str(item["데이터값"] or "")
+    item["데이터값"] = display[:2000]
+    try:
+        raw = item["DB 상위값 JSON"]
+        top = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(top, list) or not all(
+            isinstance(v, dict) and isinstance(v.get("value"), str)
+            and type(v.get("truncated")) is bool and type(v.get("frequency")) is int
+            and v["frequency"] > 0 for v in top
+        ):
+            return item
+        item["DB 상위값 JSON"] = top
+        if not top or any(v["truncated"] for v in top) or int(item["DB 생략 고유값 개수"]) != 0:
+            return item
+        values = json.loads(display)
+        covered = {v["value"] for v in top if v["value"].strip().casefold() != "null"}
+        if (isinstance(values, list) and values and len(values) == len(covered)
+                and len(values) == int(item["고유값 개수"]) and set(values) == covered):
+            del item["데이터값"]
+    except (ValueError, TypeError, KeyError):
+        # 표시값이 엑셀에서 잘렸거나 원본 형식이 불명확하면 기존 표시값을 유지한다.
+        pass
+    return item
 
 
 class ProfileBatchBuilder(Component):
@@ -129,9 +159,7 @@ class ProfileBatchBuilder(Component):
                     raise ValueError("Invalid automatic exclusion profile")
                 auto.append(record)
             else:
-                # 상위값 JSON이 이미 상세 근거. 긴 표시용 값은 중복 전송하지 않음.
-                record["데이터값"] = str(record["데이터값"] or "")[:2000]
-                llm.append(record)
+                llm.append(model_record(record))
         batches = []
 
         for trial in range(1, self.trial_count + 1):
@@ -142,7 +170,7 @@ class ProfileBatchBuilder(Component):
                     batch += 1
                     batches.append({
                         "trial": trial, "batch": batch, "row_count": len(chunk),
-                        "mode": mode, "data": json.dumps(chunk, ensure_ascii=False),
+                        "mode": mode, "data": json.dumps(chunk, ensure_ascii=False, separators=(",", ":")),
                     })
 
         self.status = (f"LLM 후보 {len(llm)} / NULL 자동 제외 {len(auto)} / 장문 자동 제외 {len(long_values)} / 예외 {len(exceptions)} / "

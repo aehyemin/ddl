@@ -1,15 +1,15 @@
 # =============================================================================
 # 목적: Batch Run 응답을 검증하고 원본 후보와 병합하여 Trial별 Excel 저장용 Table 생성.
 # 입력: Read Excel Table, Batch Builder Table, Batch Run Table.
-# 설정: Response Column(기본 model_response), Input Column(기본 text_input),
+# 설정: Response Column(기본 model_response), Input Column(기본 data),
 #       Index Column(기본 batch_index), Index Base(기본 0).
 # 출력: 원본 컬럼 + 공통코드 여부 + 판별근거 + trial/batch/검증오류.
 # 연결: Read Excel -> Source Table, Batch Builder -> Batch Plan,
-#       Batch Run -> Batch Results, 출력 Table -> Write File.
+#       Batch Run -> Batch Results, 출력 Table -> Result Exporter.Source Table.
 # 주의: batch_index가 실제 입력 행의 위치임을 소규모 테스트로 확인해야 한다.
 #       동일 입력이 반복되므로 인덱스 없이 Trial을 추정하지 않는다.
 #       오류 행은 보존하되 잘못된 판별값을 기입하지 않는다.
-#       기본 Write File은 단일 시트 저장용이다. 별도 분리 스크립트로 Trial별 시트 생성.
+#       Result Exporter에서 Trial별 시트를 생성한다.
 # =============================================================================
 import json
 import re
@@ -148,7 +148,7 @@ class BatchResultMerger(Component):
         DataFrameInput(name="batch_plan", display_name="Batch Plan", required=True),
         HandleInput(name="batch_results", display_name="Batch Results", input_types=["DataFrame", "Table"], required=True),
         StrInput(name="response_column", display_name="Response Column", value="model_response"),
-        StrInput(name="input_column", display_name="Input Column", value="text_input"),
+        StrInput(name="input_column", display_name="Input Column", value="data"),
         StrInput(name="index_column", display_name="Index Column", value="batch_index"),
         IntInput(name="index_base", display_name="Index Base", value=0),
     ]
