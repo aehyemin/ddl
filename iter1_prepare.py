@@ -78,7 +78,9 @@ SYSTEM_GROUPS={
     "SAP": ("SAP","ERP","ERP(SAP)","SAP (ERP)"),
     "ESH": ("ESH","ESH (SHE Portal)","SHE Portal","SHE Portal (안전포탈)"),
     "LAS": ("LAS","LAS (법무)","LAS (법무시스템)"),
-    "LIMS_1.0": ("LIMS_1.0","LIMS1.0","LIMS 1.0","LIMS"),
+    # Shared LIMS is a separate system, not a synonym for either version.
+    "LIMS": ("LIMS",),
+    "LIMS_1.0": ("LIMS_1.0","LIMS1.0","LIMS 1.0"),
     "LIMS_2.0": ("LIMS_2.0","LIMS2.0","LIMS 2.0"),
     "MES": ("MES","MES(MES1.0 포함)"),
     "MX": ("MX","MX (eMBR 시스템)"),
