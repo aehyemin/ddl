@@ -89,7 +89,7 @@ class CustomBatchRunner(Component):
         if not tag:
             raise ValueError('Model Tag is required; identify model and settings')
         # Avoid serializing credentials or client objects; tag must identify deployment/settings.
-        identity = {'version': 1, 'rows': rows, 'instruction': instruction, 'column': self.column_name, 'model_tag': tag}
+        identity = {'version': 2, 'rows': rows, 'instruction': instruction, 'column': self.column_name, 'model_tag': tag}
         fingerprint = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True, allow_nan=False, default=str).encode('utf-8')).hexdigest()
         root = Path(str(self.checkpoint_directory).strip().strip(chr(34))).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
@@ -107,6 +107,21 @@ class CustomBatchRunner(Component):
                 parsed = json.loads(payload)
                 if not isinstance(parsed, list):
                     raise ValueError("Batch input must be JSON array")
+                mode = row.get("mode","LLM")
+                if mode == "AUTO_NULL":
+                    for r in parsed:
+                        if (r["DB 조회 상태"] != "SUCCESS" or int(r["DB 표본 행수"]) <= 0
+                            or int(r["DB 유효 데이터 개수"]) != 0
+                            or int(r["DB NULL 개수"]) + int(r["DB 문자열 NULL 개수"]) != int(r["DB 표본 행수"])):
+                            raise ValueError("Invalid AUTO_NULL batch")
+                    result["model_response"] = json.dumps([
+                        {"No": r["No"], "공통코드 여부": "N",
+                         "판별근거": "자동 제외: 샘플 기준 SQL NULL 또는 문자열 NULL 100% (LLM 미호출)"}
+                        for r in parsed], ensure_ascii=False)
+                    result["runner_ms"] = round((time.monotonic()-t)*1000,3)
+                    return result
+                if mode != "LLM":
+                    raise ValueError("Unknown batch mode")
                 # Instruction과 입력 데이터의 경계를 명확히 구분. 템플릿 치환 불필요.
                 prompt = instruction + "\n\n[입력 JSON]\n" + payload
                 response = model.invoke(prompt)
@@ -164,7 +179,7 @@ class CustomBatchRunner(Component):
                     lf.write(f"+{time.monotonic()-started:.1f}s {msg}\n")
                     lf.flush()
                     self.log(msg)
-                log(f"START batches={len(rows)} resume={done} concurrency={workers}")
+                log(f"START batches={len(rows)} LLM={sum(r.get('mode','LLM')=='LLM' for r in rows)} AUTO_NULL={sum(r.get('mode')=='AUTO_NULL' for r in rows)} resume={done} concurrency={workers}")
                 remaining = [(i,row) for i,row in enumerate(rows) if ordered[i] is None]
                 if remaining:
                     # Only the coordinator writes checkpoints; completion order can differ.
