@@ -60,6 +60,11 @@ class ProfileBatchBuilder(Component):
             if len(hits)!=1:
                 raise ValueError("Required header: "+field)
             mapping[hits[0]]=field
+        for field in ["판별 대상 여부","DB 유효 데이터 개수","DB 문자열 NULL 개수","자동 제외 사유"]:
+            hits = [c for c in df.columns if norm(c)==norm(field)]
+            if len(hits)!=1:
+                raise ValueError("NULL 판별 컬럼 누락/중복: "+field+"; 최신 profile_to_excel.py로 다시 변환하세요.")
+            mapping[hits[0]]=field
         df = df[list(mapping)].rename(columns=mapping)
         # No와 기존 업무 정보 유지. 기존 판정/실행 시간/오류 상세는 모델에 전달하지 않음.
         # DB 상위값은 이미 프로파일러에서 20개로 제한됨.
@@ -77,26 +82,36 @@ class ProfileBatchBuilder(Component):
             )
         )
 
+        auto, llm = [], []
+        for record in records:
+            flag = record.pop("판별 대상 여부")
+            why = record.pop("자동 제외 사유")
+            if flag not in ("Y","N"):
+                raise ValueError("Invalid 판별 대상 여부")
+            if flag == "N":
+                if (record["DB 조회 상태"] != "SUCCESS"
+                    or int(record["DB 표본 행수"]) <= 0
+                    or int(record["DB 유효 데이터 개수"]) != 0
+                    or int(record["DB NULL 개수"]) + int(record["DB 문자열 NULL 개수"]) != int(record["DB 표본 행수"])
+                    or why != "샘플 기준 SQL NULL 또는 문자열 NULL 100%"):
+                    raise ValueError("Invalid automatic exclusion profile")
+                auto.append(record)
+            else:
+                llm.append(record)
         batches = []
 
         for trial in range(1, self.trial_count + 1):
-            for start in range(
-                0, len(records), self.batch_size
-            ):
-                chunk = records[
-                    start:start + self.batch_size
-                ]
+            batch = 0
+            for mode, items in (("LLM", llm), ("AUTO_NULL", auto)):
+                for start in range(0, len(items), self.batch_size):
+                    chunk = items[start:start + self.batch_size]
+                    batch += 1
+                    batches.append({
+                        "trial": trial, "batch": batch, "row_count": len(chunk),
+                        "mode": mode, "data": json.dumps(chunk, ensure_ascii=False),
+                    })
 
-                batches.append({
-                    "trial": trial,
-                    "batch": start // self.batch_size + 1,
-                    "row_count": len(chunk),
-                    "data": json.dumps(
-                        chunk,
-                        ensure_ascii=False,
-                    ),
-                })
-
-        self.status = f"{len(batches)}개 요청 생성"
+        self.status = (f"LLM 후보 {len(llm)} / NULL 자동 제외 {len(auto)} / "
+                       f"LLM 요청 {sum(b['mode']=='LLM' for b in batches)} / Trial {self.trial_count}")
 
         return DataFrame(batches)
