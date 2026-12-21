@@ -1,0 +1,311 @@
+# ITER1 workbook merge. No DB/LLM/exclusion-list application.
+# python 2026-12-21_iter1_merge.py "ITER1_원본" --output "ITER1_취합.xlsx"
+# Workbook 2nd sheet, detect actual header among first 10 rows.
+import argparse
+import re
+from collections import Counter, defaultdict
+from datetime import date, datetime, timezone
+from pathlib import Path
+from zipfile import ZipFile
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+FIELDS = [
+    "Schema", "Table", "Table 설명", "Column 순서", "Column", "Column 설명",
+    "Data Type", "Max Length", "Precision", "Scale", "Nullable(Y/N)",
+    "Default", "Computed(Y/N)", "Create Date", "Modifiy Date", "비고", "Iteration",
+]
+KEYS = ("Schema", "Table", "Column")
+ALI = {
+    "Schema": ("Schema", "Schema Name", "스키마"),
+    "Table": ("Table", "Table Name", "테이블"),
+    "Column": ("Column", "Column Name", "컬럼"),
+    "Column 순서": ("Column 순서", "Column Order", "Ordinal Position"),
+    "Nullable(Y/N)": ("Nullable(Y/N)", "Nullable"),
+    "Computed(Y/N)": ("Computed(Y/N)", "Computed"),
+    "Modifiy Date": ("Modifiy Date", "Modify Date", "Modified Date"),
+    "Iteration": ("Iteration", "Iter", "Iteration 구분", "Iteration No"),
+}
+
+def blank(x):
+    return x is None or isinstance(x, str) and not x.strip()
+
+def norm(x):
+    return re.sub(r"\s+", "", str(x or "")).casefold()
+
+def equal_value(x):
+    if isinstance(x, (datetime, date)):
+        return x.isoformat()
+    return str(x).strip()
+
+def merged_lookup(ws, max_header=0):
+    # Propagate only explicitly merged cells, not ordinary blanks.
+    # Avoid expanding full worksheet ranges into a cell dictionary.
+    return list(ws.merged_cells.ranges)
+
+def read_cell(ws, row, col, merges):
+    cell = ws.cell(row, col)
+    if cell.value is not None:
+        return cell.value
+    for r in merges:
+        if r.min_row <= row <= r.max_row and r.min_col <= col <= r.max_col:
+            return ws.cell(r.min_row, r.min_col).value
+    return None
+
+def detect_header(ws, merges, forced_row=None, iteration_column=None):
+    # Compare lower header row exactly; allow a vertically merged header from upper row.
+    alias = {f: {norm(v) for v in ALI.get(f, (f,))} for f in FIELDS}
+    if iteration_column:
+        alias["Iteration"] = {norm(iteration_column)}
+    matches = []
+    for row in [forced_row] if forced_row else range(1, min(10, ws.max_row)+1):
+        if row > ws.max_row:
+            continue
+        headers = [norm(read_cell(ws, row, i, merges)) for i in range(1, ws.max_column+1)]
+        mapping = {}
+        for f, names in alias.items():
+            hits = [i for i, h in enumerate(headers, 1) if h in names]
+            if len(hits) == 1:
+                mapping[f] = hits[0]
+        # Iteration sometimes exists in top grouping row with blank subheader.
+        if "Iteration" not in mapping and row > 1:
+            possible = [i for i,h in enumerate(headers,1)
+                        if not h and norm(read_cell(ws,row-1,i,merges)) in alias["Iteration"]]
+            if len(possible) == 1:
+                mapping["Iteration"] = possible[0]
+        if all(f in mapping for f in KEYS):
+            matches.append((len(mapping), row, mapping))
+    if not matches:
+        raise ValueError("Schema/Table/Column 헤더 없음. --header-row 확인")
+    _, row, mapping = max(matches, key=lambda x: (x[0], -x[1]))
+    missing = [f for f in FIELDS if f not in mapping]
+    if missing:
+        raise ValueError("헤더 누락 또는 중복: " + ", ".join(missing))
+    if len(set(mapping.values())) != len(mapping):
+        raise ValueError("한 컬럼에 여러 헤더가 매핑됨")
+    return row, mapping
+
+def iter_one(value):
+    # Match exact iteration marker, never Iteration 10.
+    s = re.sub(r"[\s_-]+", "", str(value or "")).casefold()
+    return s in ("iteration1", "iter1", "1", "1.0")
+
+def parse_file(path, sheet_num, header_row, iteration_column):
+    wb = load_workbook(path, data_only=True)
+    try:
+        if "01_취합요약" in wb.sheetnames and "02_취합결과" in wb.sheetnames:
+            raise ValueError("이 프로그램의 기존 취합 산출물입니다. 원본 파일만 사용하세요.")
+        if sheet_num > len(wb.worksheets):
+            raise ValueError(f"{sheet_num}번 시트 없음")
+        ws = wb.worksheets[sheet_num-1]
+        merges = merged_lookup(ws)
+        h, mapping = detect_header(ws, merges, header_row, iteration_column)
+        stats = Counter()
+        valid, bad = [], []
+        for i in range(h+1, ws.max_row+1):
+            # Entirely empty physical rows should not become records via merged cells.
+            if all(blank(ws.cell(i,j).value) for j in mapping.values()):
+                continue
+            values = {f: read_cell(ws,i,j,merges) for f,j in mapping.items()}
+            stats["읽은 행"] += 1
+            if not iter_one(values["Iteration"]):
+                stats["Iteration 1 외(공란 포함)"] += 1
+                continue
+            stats["Iteration 1"] += 1
+            record = {**values, "원본파일": path.name, "원본시트": ws.title, "원본행": i}
+            if any(blank(values[f]) for f in KEYS):
+                stats["식별키 오류"] += 1
+                bad.append({**record, "오류":"Schema/Table/Column 공란"})
+            else:
+                valid.append(record)
+        return valid, bad, {"원본파일":path.name, "원본시트":ws.title,
+                            "헤더행":h, **{f:stats[f] for f in ("읽은 행","Iteration 1 외(공란 포함)","Iteration 1","식별키 오류")}}
+    finally:
+        wb.close()
+
+def parse_modified(value):
+    if blank(value):
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, date):
+        dt = datetime.combine(value, datetime.min.time())
+    else:
+        raw = str(value).strip()
+        # Deliberately do not guess month/day order.
+        if not re.match(r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", raw):
+            return None
+        raw = re.sub(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})",
+                     lambda m: f"{int(m[1]):04d}-{int(m[2]):02d}-{int(m[3]):02d}", raw)
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+def comparable(r, f):
+    v = r[f]
+    if blank(v):
+        return ""
+    if f in ("Create Date", "Modifiy Date"):
+        dt = parse_modified(v)
+        if dt is not None:
+            return dt.isoformat()
+    return equal_value(v)
+
+def signatures(r):
+    return tuple(comparable(r,f) for f in FIELDS if f not in (*KEYS,"Iteration","Modifiy Date"))
+
+def merge_records(records, case_sensitive=False):
+    grouped = defaultdict(list)
+    for r in records:
+        key = tuple(str(r[f]).strip() for f in KEYS)
+        if not case_sensitive:
+            key = tuple(v.casefold() for v in key)
+        grouped[key].append(r)
+    clean, conflicts, duplicates, provenance = [], [], [], []
+    conflict_keys = unresolved = 0
+    for rows in grouped.values():
+        fields = [f for f in FIELDS if f not in (*KEYS,"Iteration")]
+        difference = [f for f in fields if len({comparable(r,f) for r in rows})>1]
+        dated = [(parse_modified(r["Modifiy Date"]),i) for i,r in enumerate(rows)]
+        dates = [d for d,i in dated if d is not None]
+        selected = None
+        if len(rows)==1:
+            selected, reason = 0, "단일 행"
+        elif not difference:
+            selected, reason = 0, "동일 내용 중복"
+        elif dates:
+            latest = max(dates)
+            top = [i for d,i in dated if d==latest]
+            sig = signatures(rows[top[0]])
+            # With equal latest dates or unreadable dates, different metadata cannot safely be ranked.
+            unknown = [i for d,i in dated if d is None]
+            if any(signatures(rows[i])!=sig for i in top[1:]+unknown):
+                reason = "최신일 동률 또는 수정일 미확인으로 내용 충돌"
+            else:
+                selected,reason=top[0],"가장 최근 Modifiy Date"
+        elif len({signatures(r) for r in rows})==1:
+            # Identical metadata with no comparable date: stable representative, date issue noted.
+            selected,reason=0,"메타데이터 동일, 수정일 비교 불가"
+        else:
+            reason="수정일 공란/형식 오류로 최신 행 결정 불가"
+        if difference:
+            conflict_keys += 1
+        if selected is None:
+            unresolved += 1
+        else:
+            combined={f:rows[selected][f] for f in FIELDS}
+            combined["Iteration"]="Iteration 1"
+            clean.append(combined)
+        for i,r in enumerate(rows):
+            status = "미확정" if selected is None else "채택" if i==selected else "미채택"
+            tracking = {"처리상태":status,"처리사유":reason,"충돌컬럼":", ".join(difference)}
+            provenance.append({**{f:r[f] for f in KEYS},
+                               **{f:r[f] for f in ("원본파일","원본시트","원본행")},
+                               **tracking})
+            if len(rows)>1:
+                duplicates.append({**r,**tracking})
+            if difference:
+                conflicts.append({**r,**tracking})
+    return clean, conflicts, duplicates, provenance, len(grouped), conflict_keys, unresolved
+
+
+def write_sheet(wb, title, headers, records):
+    ws = wb.create_sheet(title)
+    ws.append(headers)
+    for c in ws[1]:
+        c.fill = PatternFill("solid",fgColor="24476A")
+        c.font = Font(bold=True,color="FFFFFF")
+    for i, item in enumerate(records,2):
+        vals = [item.get(h) for h in headers]
+        ws.append(vals)
+        for j,v in enumerate(vals,1):
+            if isinstance(v,str):
+                ws.cell(i,j).data_type = "s"  # Default/description strings are not Excel formulas.
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+    for j,h in enumerate(headers,1):
+        ws.column_dimensions[get_column_letter(j)].width = 35 if h in ("Table 설명","Column 설명","비고","Default","충돌컬럼","오류") else 22
+    return ws
+
+def main():
+    ap = argparse.ArgumentParser(description="ITER1 다중 Excel 통합/중복/충돌 검사")
+    ap.add_argument("inputs", nargs="+", type=Path, help="원본 폴더 또는 개별 xlsx 파일들")
+    ap.add_argument("--output",type=Path,default=Path("ITER1_취합.xlsx"))
+    ap.add_argument("--sheet",type=int,default=2,help="시트 번호(1부터)")
+    ap.add_argument("--header-row",type=int,help="실제 상세 헤더 행 번호(1부터)")
+    ap.add_argument("--iteration-column",help="Iteration 헤더명이 다를 때 실제 이름")
+    ap.add_argument("--case-sensitive",action="store_true",help="식별키 대소문자 구분")
+    args = ap.parse_args()
+    if args.sheet<1 or args.header_row is not None and args.header_row<1:
+        ap.error("시트와 헤더 행 번호는 1 이상이어야 합니다.")
+    if args.output.suffix.lower()!=".xlsx" or args.output.exists():
+        ap.error("새 .xlsx 출력 파일명을 지정하세요.")
+    paths = []
+    for p in args.inputs:
+        if p.is_dir():
+            paths.extend(sorted((f for f in p.iterdir() if f.is_file() and f.suffix.lower()==".xlsx" and not f.name.startswith("~$")),key=lambda f:f.name.casefold()))
+        elif p.is_file() and p.suffix.lower()==".xlsx" and not p.name.startswith("~$"):
+            paths.append(p)
+        else:
+            ap.error(f"xlsx 파일 또는 폴더가 아닙니다: {p}")
+    paths = list(dict.fromkeys(p.resolve() for p in paths))
+    if not paths:
+        ap.error("입력 xlsx 없음")
+    if args.output.resolve() in paths:
+        ap.error("출력과 입력 경로 중복")
+    records, bad, stats = [], [], []
+    for p in paths:
+        try:
+            v,b,s = parse_file(p,args.sheet,args.header_row,args.iteration_column)
+        except Exception as e:
+            raise ValueError(f"{p.name}: {e}") from e
+        records.extend(v); bad.extend(b); stats.append(s)
+        print(f"{p.name}: Iteration 1 {s['Iteration 1']}행 / 키오류 {len(b)}행")
+    clean, conflicts, duplicates, provenance, unique, conflict_count, unresolved = merge_records(records,args.case_sensitive)
+    metrics = [
+        ("입력 파일 수",len(paths)), ("읽은 행",sum(s["읽은 행"] for s in stats)),
+        ("Iteration 1 외(공란 포함)",sum(s["Iteration 1 외(공란 포함)"] for s in stats)),
+        ("Iteration 1",len(records)+len(bad)), ("식별키 오류 행",len(bad)),
+        ("유효 원본 행",len(records)), ("고유 후보 수",unique),
+        ("중복 초과 행",len(records)-unique), ("취합 완료 후보",len(clean)),
+        ("내용 충돌 후보(채택 포함)",conflict_count), ("최신 행 미확정 후보",unresolved),
+    ]
+    wb=Workbook(); wb.remove(wb.active)
+    summary=write_sheet(wb,"01_취합요약",["항목","값"],[{"항목":k,"값":v} for k,v in metrics])
+    # Second worksheet uses one selected latest row per key; unresolved rows are kept in conflict sheet.
+    write_sheet(wb,"02_취합결과",FIELDS,clean)
+    source_cols=["원본파일","원본시트","원본행"]
+    write_sheet(wb,"03_충돌검토",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼"],conflicts)
+    write_sheet(wb,"04_중복내역",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼"],duplicates)
+    write_sheet(wb,"05_입력오류",FIELDS+source_cols+["오류"],bad)
+    write_sheet(wb,"06_파일별통계",["원본파일","원본시트","헤더행","읽은 행","Iteration 1 외(공란 포함)","Iteration 1","식별키 오류"],stats)
+    write_sheet(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼"],provenance)
+    made=False
+    try:
+        with args.output.open("xb") as f:
+            made=True
+            wb.save(f)
+        with ZipFile(args.output) as z:
+            if z.testzip() is not None:
+                raise ValueError("출력 Excel ZIP 검사 실패")
+        check=load_workbook(args.output,read_only=True)
+        try:
+            if check.sheetnames!=wb.sheetnames:
+                raise ValueError("출력 Excel 시트 검사 실패")
+        finally:
+            check.close()
+    except Exception:
+        if made:
+            args.output.unlink(missing_ok=True)
+        raise
+    finally:
+        wb.close()
+    print(f"완료: {args.output} / 고유후보 {unique} / 취합 {len(clean)} / 충돌 {conflict_count} / 미확정 {unresolved} / 키오류 {len(bad)}")
+
+if __name__ == "__main__":
+    main()
