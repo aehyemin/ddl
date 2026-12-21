@@ -14,6 +14,29 @@ from openpyxl.cell import WriteOnlyCell
 
 LIMIT = 1048575
 VALUE_HEADERS = ["No", "데이터값", "빈도", "SQL NULL"]
+NULL_HEADERS = ["DB 문자열 NULL 개수", "DB 유효 데이터 개수", "DB 통합 NULL 비율", "판별 대상 여부", "자동 제외 사유"]
+AUTO_REASON = "샘플 기준 SQL NULL 또는 문자열 NULL 100%"
+
+def null_profile(p, groups):
+    result = dict.fromkeys(NULL_HEADERS, "")
+    result["판별 대상 여부"] = "Y"
+    if p["DB 조회 상태"] != "SUCCESS":
+        return result
+    count = int(p["DB 표본 행수"])
+    sql_null = sum(int(v["빈도"]) for v in groups if v["SQL NULL"] == "Y")
+    if sql_null != int(p["DB NULL 개수"]):
+        raise ValueError("Checkpoint SQL NULL count mismatch")
+    string_null = sum(int(v["빈도"]) for v in groups
+                      if v["SQL NULL"] == "N" and isinstance(v["데이터값"], str)
+                      and v["데이터값"].strip().casefold() == "null")
+    valid = count - sql_null - string_null
+    if valid < 0:
+        raise ValueError("Invalid NULL count")
+    result.update({"DB 문자열 NULL 개수": string_null, "DB 유효 데이터 개수": valid,
+                   "DB 통합 NULL 비율": (sql_null + string_null)/count if count else ""})
+    if count > 0 and valid == 0:
+        result.update({"판별 대상 여부": "N", "자동 제외 사유": AUTO_REASON})
+    return result
 
 def append_safe(ws, values):
     cells = []
@@ -68,15 +91,20 @@ def convert(folder, output):
     sheet_index = 1
     pheaders = None
     success = 0
+    auto_excluded = 0
     for i, obj in enumerate(records(folder/"profiles.jsonl"), 1):
-        p = obj["profile"]
+        p = dict(obj["profile"])
+        groups = obj["values"]
+        if set(p).intersection(NULL_HEADERS):
+            raise ValueError("Reserved NULL profiling headers already exist")
+        p.update(null_profile(p, groups))
+        auto_excluded += p["판별 대상 여부"] == "N"
         if pheaders is None:
             pheaders = list(p)
             append_safe(pws,pheaders)
         if set(p) != set(pheaders):
             raise ValueError("Profile header mismatch")
         append_safe(pws,[p[h] for h in pheaders])
-        groups = obj["values"]
         if p["DB 조회 상태"] == "SUCCESS":
             success += 1
             nonnull = sum(v["SQL NULL"]=="N" for v in groups)
@@ -120,7 +148,7 @@ def convert(folder, output):
     finally:
         if temp.exists():
             temp.unlink()
-    print(f"Saved: {output} / success={success} failed={expected-success} values={vcount} / {time.monotonic()-started:.1f}s",flush=True)
+    print(f"Saved: {output} / success={success} failed={expected-success} auto_excluded={auto_excluded} llm_candidates={expected-auto_excluded} values={vcount} / {time.monotonic()-started:.1f}s",flush=True)
 
 def main():
     parser=argparse.ArgumentParser()
