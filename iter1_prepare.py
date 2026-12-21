@@ -73,6 +73,8 @@ def effective(ws,r,c,merges):
 
 # Comparison aliases only: never modify displayed/source Schema values.
 SYSTEM_GROUPS={
+    "CAMS": ("CAMS",),
+    "CRMS": ("CRMS",),
     "SAP": ("SAP","ERP","ERP(SAP)","SAP (ERP)"),
     "ESH": ("ESH","ESH (SHE Portal)","SHE Portal","SHE Portal (안전포탈)"),
     "LAS": ("LAS","LAS (법무)","LAS (법무시스템)"),
@@ -86,7 +88,7 @@ SYSTEM_ALIASES={norm_header(a):canonical for canonical,aliases in SYSTEM_GROUPS.
 
 def system_display_key(value):
     s=str(value).strip()
-    return SYSTEM_ALIASES.get(norm_header(s),s)
+    return SYSTEM_ALIASES.get(norm_header(s),re.sub(r"\s+","",s))
 
 def configure_system_maps(pairs):
     for item in pairs or []:
