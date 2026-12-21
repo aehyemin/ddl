@@ -169,9 +169,11 @@ def merge_records(records, case_sensitive=False):
     conflict_keys = unresolved = supplemented = date_keys = resolved_table_desc = 0
     date_fields = ("Create Date", "Modifiy Date")
     content_fields = [f for f in FIELDS if f not in (*KEYS,"Iteration",*date_fields)]
+    # 작성 충실도는 Data Type까지의 컬럼 단위 작성정보만 비교. 뒤의 선택/타입별 메타정보는 점수에서 제외.
+    priority_fields = ("Column 순서", "Column 설명", "Data Type")
     for rows in grouped.values():
         # 값이 가장 많이 채워진 원본 행을 대표로 사용. 동률은 입력 순서.
-        rep = max(range(len(rows)),key=lambda i:sum(not blank(rows[i][f]) for f in content_fields))
+        rep = max(range(len(rows)),key=lambda i:sum(not blank(rows[i][f]) for f in priority_fields))
         order = [rep]+[i for i in range(len(rows)) if i!=rep]
         combined = {f: rows[rep][f] for f in KEYS}
         combined["Iteration"] = "Iteration 1"
@@ -180,8 +182,7 @@ def merge_records(records, case_sensitive=False):
         difference, unresolved_fields, fill_fields, date_difference, auto_fields = [], [], [], [], []
         # Table 설명만 채운 행보다 실제 컬럼 메타데이터를 작성한 행을 우선한다.
         # Data Type이 기입된 원본 행이 정확히 하나이고, 다른 행보다 내용도 많을 때만 자동 채택.
-        column_fields = [f for f in content_fields if f != "Table 설명"]
-        scores = [sum(not blank(r[f]) for f in column_fields) for r in rows]
+        scores = [sum(not blank(r[f]) for f in priority_fields) for r in rows]
         typed = [i for i,r in enumerate(rows) if not blank(r["Data Type"])]
         authoritative = typed[0] if len(typed)==1 and all(scores[typed[0]]>scores[j] for j in range(len(rows)) if j!=typed[0]) else None
         for f in content_fields:
