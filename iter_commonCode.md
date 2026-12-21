@@ -1,0 +1,84 @@
+# Iter1 공통코드 후보 생성
+
+2026-12-21 기준. Python 코드는 저장소 최상위에서 같은 날짜가 붙은 파일을 사용한다. 터미널 작업에는 Python, pandas, openpyxl을 사용한다. Langflow에서는 각 컴포넌트의 코드를 편집기에 붙여 넣고 빌드한다. 경로는 실행 환경에서 읽고 쓸 수 있는 경로로 바꾼다.
+
+## 이미 DB 조회를 끝냈다면
+
+1. 마지막 조회 또는 재조회가 끝난 폴더에서 manifest.json, profiles.jsonl, excluded.json을 확인한다. 아래 명령의 FLOW1_RESULT를 이 폴더 경로로 바꾼다. DB 재조회는 생략한다.
+2. 기존 03 파일은 보관하고 새 폴더에 생성한다. 이전 2시트 파일은 새 Reader에서 받지 않는다.
+3. Flow 2에서 Reader 코드를 2026-12-21_iter1_profile_read_excel.py로 교체한다. 기존 Iter1 Builder, Runner, Merger, Exporter는 계속 사용할 수 있다. 이전 배치와 입력 구성이 달라지므로 새 실행에는 새 체크포인트 폴더를 지정한다.
+4. 보고서는 최신 2026-12-21_iter1_report.py를 사용한다. 03과 동일한 Flow 1 체크포인트를 지정한다.
+
+```bash
+python 2026-12-21_iter1_profile_to_excel.py "FLOW1_RESULT" --output "ITER1_run/03_ITER1_DB_Profiled.xlsx"
+```
+
+| 03 시트 | 분류 기준 | 처리 |
+|---|---|---|
+| 1. LLM 판별 대상 | 조회 성공, 판별 대상 여부 Y | Flow 2 및 05 보고서 입력 |
+| 2. LLM 판별 비대상 | 표본 전체가 SQL NULL 또는 문자열 null, VALUE_TOO_LONG, 지정된 문서 예외 | 자동 N 근거 보관 |
+| 3. 미존재 및 조회 실패 | 자동 N으로 확정하지 않은 조회 실패 | 오류별 확인 및 필요 시 재조회 |
+
+판별 대상 Y는 모델에 보낸다는 뜻이다. 실제 공통코드 여부는 이후에 결정한다. 유효 고유값 1개와 표본 0행은 기존 규칙대로 유지한다. 각 시트의 No를 다시 매기지 않는다. DB 레코드 SHA256은 보고서에서 원본 대조에 사용하고 모델 입력에서 제외한다.
+
+- 1번 행 수 = llm_candidates, 2번 = auto_excluded, 3번 = missing_columns. 헤더를 제외한 세 시트의 합이 전체 조회 대상 수와 같아야 한다.
+- cleaned는 1번과 2번의 합이다. unresolved는 1번에 남은 미해결 실패 건수다. 3번에는 미존재 외의 실패도 있을 수 있다.
+
+## 처음부터 시작하는 경우
+
+### 01 취합 및 02 조회 대상 생성
+
+2026-12-21_iter1_prepare.py와 2026-12-21_iter1_merge.py를 같은 위치에 둔다. 원본 폴더에서 시작할 때 아래 명령을 실행한다.
+
+```bash
+python 2026-12-21_iter1_prepare.py "원본폴더" "수집목록.xlsx" --raw
+```
+
+ITER1_prepared 폴더의 01_ITER1_취합.xlsx에서 충돌을 확인한다. 미확정 항목은 검토 후 Schema, Table, Column별 한 행으로 02_취합결과 시트에 반영한다. 검토된 취합본에서 재개할 때 아래 명령을 사용한다.
+
+```bash
+python 2026-12-21_iter1_prepare.py "ITER1_prepared/01_ITER1_취합.xlsx" "수집목록.xlsx" --reviewed --output-dir "ITER1_reviewed"
+```
+
+수집목록 3번 시트에서 Iteration 1이고 수집대상인 시스템·테이블만 남긴다. 02_ITER1_조회대상.xlsx의 시스템 매핑과 목록 대조 결과를 확인한다.
+
+### Flow 1에서 DB 조회 후 03 생성
+
+| Langflow 코드 | 연결 및 설정 |
+|---|---|
+| 2026-12-21_iter1_read_excel.py | 02 파일, Sheet Number 1, Skip Classified OFF. Max Rows 10으로 테스트 후 전체는 0 |
+| 2026-12-21_iter1_db_profiler.py | Reader.Table → Source Table. 사내 DB 연결 설정, Sample Size 100, Query Timeout Seconds 30. Output Directory 지정 후 Saved Profile 실행 |
+| 2026-12-21_iter1_db_retry_profiler.py | 실패 건을 재조회할 때 Profile Directory에 기존 실행 폴더 지정 |
+| 2026-12-21_iter1_sapfi_retry.py | 해당 시스템의 누락 테이블 재조회가 필요한 경우에만 사용 |
+
+첫 실행은 Resume Directory를 비운다. 중단한 작업은 이전 실행 종료 후 동일 입력과 설정으로 manifest.json이 있는 폴더를 지정해 재개한다. 테스트와 전체 실행은 폴더를 구분한다. 재조회 후에는 최종 병합된 result 폴더를 사용한다. 문서 첫 부분의 변환 명령으로 03을 만든다.
+
+## Flow 2에서 04 판별 결과 생성
+
+| 역할 | 코드 | 설정 |
+|---|---|---|
+| Reader | 2026-12-21_iter1_profile_read_excel.py | 새 03 파일 절대경로, Max Rows 10으로 테스트 후 전체는 0 |
+| Builder | 2026-12-21_iter1_profile_batch_builder.py | Batch Size 20, Trial Count 3 |
+| Runner | 2026-12-21_iter1_custom_batch_runner.py | Column Name data, Instruction에 iter1_판별지침.md 내용 입력, Concurrency 2, 실제 Model Tag, 실행별 체크포인트 경로 |
+| Merger | 2026-12-21_iter1_batch_result_merger.py | Response Column model_response, Input Column data, Index Column batch_index, Index Base 0 |
+| Exporter | 2026-12-21_iter1_result_exporter.py | 테스트는 ITER1_test, 전체는 ITER1_run |
+
+연결 순서
+
+1. Reader.Table → Builder.Source Table 및 Merger.Source Table
+2. Builder.Table → Runner.Table 및 Merger.Batch Plan
+3. Language Model → Runner.Language Model
+4. Runner.Table → Merger.Batch Results
+5. Merger.Table → Exporter.Source Table
+
+Builder의 자동 제외 배치 건수는 모두 0이어야 한다. 전체 실행 후 04_ITER1_판별결과.xlsx에서 Trial_1, Trial_2, Trial_3 각각의 No 집합과 건수가 03의 1번 시트와 같은지 확인한다. 보류대상과 오류대상은 참고 목록이다. 재판별한 결과는 해당 Trial 시트에 반영한다. 테스트 10건 결과와 전체 03을 섞어 보고서를 만들지 않는다.
+
+## 05 판별 보고서와 06 정의 후보 생성
+
+```bash
+python 2026-12-21_iter1_report.py "ITER1_run/03_ITER1_DB_Profiled.xlsx" "ITER1_run/04_ITER1_판별결과.xlsx" --checkpoint-dir "FLOW1_RESULT" --output "ITER1_run/05_ITER1_판별보고서.xlsx"
+```
+
+- 05는 03의 첫 시트만 기준으로 3회 판별 결과와 검토 대상을 집계한다. 모델이 N으로 판단한 행은 평가에 포함된다. 사전에 자동 N으로 분리한 행은 포함되지 않는다.
+- 06_ITER1_공통코드_정의후보.xlsx는 같은 폴더에 생성된다. 기본적으로 안정성기반판별 Y인 컬럼을 유효 고유값별로 펼친다. 코드그룹, 코드그룹명, 코드명은 후속 검토에서 채운다.
+- 이미 같은 이름의 결과가 있으면 새 출력 폴더를 사용한다. 체크포인트와 엑셀, 접속 정보는 내부 실행 환경에만 보관한다.

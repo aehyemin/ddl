@@ -1,7 +1,7 @@
 # 2026-12-16: DB Profiler JSONL 체크포인트 -> db_profiled.xlsx.
-# 사용: python 2026-12-16_profile_to_excel.py "실행폴더"
+# 사용: python 2026-12-21_iter1_profile_to_excel.py "실행폴더"
 # 필요: openpyxl. DB/LLM 연결 없음. 조회가 완료된 폴더만 변환.
-# 1 Profile (판별용), 2 미존재컬럼. No는 원본 유지.
+# 1 LLM 판별 대상, 2 LLM 판별 비대상, 3 미존재 및 조회 실패. No는 원본 유지.
 # 결과는 폐쇄망의 승인된 경로에만 보관. 입력 및 기존 출력 덮어쓰기 금지.
 import argparse
 import hashlib
@@ -127,14 +127,15 @@ def convert(folder, output):
         raise ValueError("Blank source keys in excluded.json; review and rerun preparation")
     started = time.monotonic()
     wb = Workbook(write_only=True)
-    pws = wb.create_sheet("Profile")
-    mws = wb.create_sheet("미존재컬럼")
-    pws.freeze_panes = mws.freeze_panes = "A2"
+    pws = wb.create_sheet("LLM 판별 대상")
+    nws = wb.create_sheet("LLM 판별 비대상")
+    mws = wb.create_sheet("미존재 및 조회 실패")
+    pws.freeze_panes = nws.freeze_panes = mws.freeze_panes = "A2"
     basic = ["No","시스템","테이블","컬럼","Column 설명","데이터값","고유값 개수"]
     missing_headers = basic[:5] + ["제외 사유", "DB 조회 오류"]
     append_safe(mws, missing_headers)
     missing = llm_candidates = 0
-    for sheet, widths in ((pws,[10,22,32,32,42,50,16]),(mws,[10,22,32,32,42,30,44])):
+    for sheet, widths in ((nws,[10,22,32,32,42,50,16]),(pws,[10,22,32,32,42,50,16]),(mws,[10,22,32,32,42,30,44])):
         for letter, width in zip("ABCDEFG", widths):
             sheet.column_dimensions[letter].width = width
     pheaders = None
@@ -170,14 +171,17 @@ def convert(folder, output):
         if pheaders is None:
             pheaders = basic + [h for h in p if h not in basic]
             append_safe(pws,pheaders)
+            append_safe(nws,pheaders)
         if set(p) != set(pheaders):
             raise ValueError("Profile header mismatch")
         if p["DB 조회 상태"] == "FAILED" and p["판별 대상 여부"] != "N":
             error = p.get("DB 조회 오류", "")
             append_safe(mws, [p[h] for h in basic[:5]] + [review_reason(error), error])
             missing += 1
+        elif p["판별 대상 여부"] == "N":
+            append_safe(nws,[p[h] for h in pheaders])
         else:
-            llm_candidates += p["판별 대상 여부"] == "Y"
+            llm_candidates += 1
             unresolved += p["DB 조회 상태"] == "FAILED" and p["판별 대상 여부"] == "Y"
             append_safe(pws,[p[h] for h in pheaders])
         vcount += len(groups)
@@ -186,7 +190,9 @@ def convert(folder, output):
     if missing + auto_excluded + llm_candidates != expected or unresolved:
         raise ValueError("Profile counts inconsistent")
     mws.auto_filter.ref = f"A1:G{missing+1}"
-    pws.auto_filter.ref = f"A1:{__import__('openpyxl').utils.get_column_letter(len(pheaders))}{expected-missing+1}"
+    last = __import__("openpyxl").utils.get_column_letter(len(pheaders))
+    pws.auto_filter.ref = f"A1:{last}{llm_candidates+1}"
+    nws.auto_filter.ref = f"A1:{last}{auto_excluded+1}"
     output.parent.mkdir(parents=True,exist_ok=True)
     temp=output.with_name(output.stem+"_"+uuid4().hex[:8]+".tmp.xlsx")
     try:

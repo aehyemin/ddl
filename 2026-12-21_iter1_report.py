@@ -1,24 +1,5 @@
-# 2026-12-18: 정의후보에 원천 데이터 타입/길이 추가. 길이 미조회 시 공란; Code Candidate Metadata로 보완.
-# 2026-12-17: 판별보고서와 공통코드 정의후보 파일 분리. 안정성기반 Y + DB SUCCESS 기준.
-# 실행: python 2026-12-16_profile_consistency.py db_profiled.xlsx trials.xlsx --output consistency.xlsx
-# 기본 별도 출력: 공통코드_정의후보.xlsx (보고서와 같은 폴더). --codes-output 으로 변경.
-# 최종 파일은 임시 파일 이동 대신 openpyxl 재저장으로 직접 생성하고 ZIP/워크북 검증.
-# 원본 데이터값 구분자가 확인된 경우에만 --value-separator 옵션 지정.
-# =============================================================================
-# LLM 반복 판별 일관성 평가 프로그램 (2026-12-10)
-# 목적: 원본 후보 목록을 기준으로 여러 LLM 실행 결과를 비교하고 수동 검토를 지원.
-# 입력 1: candidates.xlsx (기본 두 번째 시트, 원본 메타데이터 및 실제 데이터값)
-# 입력 2: trials.xlsx (각 시트에 한 번의 LLM 판별 결과)
-# 필수 식별 컬럼: 시스템/시스템명, 테이블/테이블명, 컬럼/컬럼명
-# Trial 필수 컬럼: 공통코드 여부(또는 공통코드여부), 선택: 판별근거/비고
-# No는 원본에 있는 경우 그대로 보존한다. 비교는 위 3개 식별 컬럼으로 수행.
-# 헤더: 기본 자동 감지(상위 30행), 필요하면 행 번호를 직접 지정한다.
-# 실행: python 2026-12-10_llm_consistency.py candidates.xlsx trials.xlsx
-# 기본 Profile 자동 선택. 옵션: --source-sheet 1 --source-header-row 3 --trial-header-row 1
-#       --sheets Trial_1 Trial_2 Trial_3 Trial_4 Trial_5 --output report.xlsx
-# 필요 패키지: pandas, openpyxl. 인터넷/LLM 호출 불필요.
-# 출력: LLM_Consistency_Report.xlsx (평가요약, 전체판별결과, 검토필요대상, 수동검토)
-# 주의: 원본 및 Trial 파일은 수정하지 않는다. 기존 출력 파일도 덮어쓰지 않는다.
+# Iter1 판별 보고서 및 정의 후보. 실행 방법은 iter_commonCode.md 참조.
+# 03 첫 시트의 LLM 대상과 04 Trial_1~3만 비교한다.
 #       원본 식별키가 중복되거나 비어 있으면 오류로 중단한다.
 #       원본에 없는 Trial 행은 검토 대상에 기록하되 평가 분모에 포함하지 않는다.
 #       최빈판별: 유효 판별 중 최빈값(동률은 Y/N 등으로 표시, 유효값 없으면 공란).
@@ -310,13 +291,6 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
     summary = [
         ("원본 후보 수", m),
         ("실행 횟수", n),
-        ("NULL 100% 자동 제외 대상 수", sum(r.get("판별 대상 여부")=="N" and not long_excluded(r) and not exception_excluded(r) for r in details)),
-        ("파일·문서 자동 N", sum(exception_excluded(r) and not iter1_exception(r).startswith("SRM") for r in details)),
-        ("미존재컬럼 시트 제외 건수", sum(exception_excluded(r) and iter1_exception(r).startswith("SRM") for r in details)),
-        ("VALUE_TOO_LONG 자동 제외 대상 수", sum(long_excluded(r) for r in details)),
-        ("LLM 판별 대상 수", sum(r.get("판별 대상 여부")!="N" for r in details)),
-        ("LLM 대상 완전 일치율", (sum(r["완전일치"] for r in details if r.get("판별 대상 여부")!="N") /
-          sum(r.get("판별 대상 여부")!="N" for r in details)) if any(r.get("판별 대상 여부")!="N" for r in details) else None),
         ("모든 실행 판별이 동일한 대상 수", full_count),
         ("완전 일치율", full_count / m),
         ("평균 일치율", sum(r["일치율(전체실행)"] for r in details) / m),
@@ -347,13 +321,13 @@ def write_report(path, summary, stats, details, review, manual, matrix, pairs):
                          "완전 일치율", "평균 일치율", "색상 기준", "해석 주의",
                          "05_값확인필요", "별도 공통코드 정의후보"],
                 "내용": [
-                    "전체 반복 판별의 일치율 및 실행별 Y/N/보류 건수. NULL 100%, VALUE_TOO_LONG 및 확인된 예외는 N으로 기록하며 LLM 대상 완전 일치율은 별도 제공.",
+                    "전체 반복 판별의 일치율 및 실행별 Y/N/보류 건수. 03 파일 1번 시트만 평가합니다.",
                     "원본 후보 전체와 실행별 판별값 및 두 가지 종합 판별 결과.",
                     "DB 조회 성공 및 모든 시행 Y 또는 N 일치만 제외. DB 실패, 전체 시행 보류, 불일치, 누락·중복·공란·비정상값 및 원본 외 반환 포함.",
                     "검토 필요 원본 후보만 제공. AI 결과 없이 독립 판별하며 공통코드 여부와 검토비고를 직접 작성. 원본 외 반환은 3번 시트에서 확인.",
                     "유효 판별 중 가장 많이 나온 값. 동률은 Y/N 등으로 표시하며 유효값이 없으면 공란.",
                     "모든 실행이 유효하고 최빈값이 단일하며 Y/N 충돌이 없으면 최빈값, 그 외에는 보류.",
-                    "모든 실행에서 동일한 유효 판별을 받은 후보 수 / 전체 원본 후보 수(자동 제외 포함). LLM 대상 완전 일치율은 자동 제외를 분모와 분자에서 제외.",
+                    "모든 실행에서 동일한 유효 판별을 받은 후보 수 / LLM 판별 대상 수.",
                     "후보별 최빈값 횟수 / 전체 실행 횟수의 평균. 누락도 분모에 포함.",
                     "2번 시트: 연노랑은 검토 필요 행, 연빨강은 Y/N 충돌 또는 누락·중복·공란·비정상값 셀.",
                     "일치율은 반복 판별의 안정성을 나타내며 정확도를 보장하지 않음.",
@@ -455,7 +429,7 @@ def main():
     parser = argparse.ArgumentParser(description="LLM 반복 판별 일관성 평가")
     parser.add_argument("source", type=Path, help="원본 후보 xlsx")
     parser.add_argument("trials", type=Path, help="실행별 결과 xlsx")
-    parser.add_argument("--source-sheet", type=int, default=None, help="원본 시트 번호(기본 Profile 이름으로 선택)")
+    parser.add_argument("--source-sheet", type=int, default=None, help="원본 시트 번호(기본 LLM 판별 대상 이름으로 선택)")
     parser.add_argument("--source-header-row", type=int, help="원본 헤더 행 번호")
     parser.add_argument("--trial-header-row", type=int, help="Trial 헤더 행 번호(모든 Trial 공통)")
     parser.add_argument("--sheets", nargs="+", help="평가할 Trial 시트명. 기본 Trial_1~Trial_3만")
@@ -482,17 +456,11 @@ def main():
         if p.exists():
             parser.error(f"출력 파일이 이미 있습니다: {p}. --output / --codes-output 으로 새 파일명을 지정하세요.")
     with pd.ExcelFile(args.source, engine="openpyxl") as book:
-        missing_count = None
-        if book.sheet_names[:2] == ["Profile", "미존재컬럼"]:
-            missing_count = len(book.parse("미존재컬럼", usecols=["No"], dtype=str, keep_default_na=False))
-        if args.source_sheet is None:
-            if "Profile" not in book.sheet_names:
-                parser.error("Profile 시트가 없습니다. 03 엑셀을 확인하세요.")
-            args.source_sheet = book.sheet_names.index("Profile") + 1
-        if args.source_sheet > len(book.sheet_names):
-            parser.error("원본 시트 번호가 범위를 벗어났습니다.")
-        source, cols, used_header = read_source(book, book.sheet_names[args.source_sheet - 1],
-                                                args.source_header_row)
+        if book.sheet_names[:3] != ["LLM 판별 대상","LLM 판별 비대상","미존재 및 조회 실패"] or args.source_sheet not in (None, 1):
+            parser.error("최신 03 파일의 1번 시트만 판별 보고서에 사용할 수 있습니다.")
+        source, cols, used_header = read_source(book, book.sheet_names[0], args.source_header_row)
+        if any(r.get("판별 대상 여부") != "Y" or r.get("DB 조회 상태") != "SUCCESS" for r in source.values()):
+            parser.error("1번 시트에 판별 비대상 또는 조회 실패가 있습니다.")
     print(f"원본 후보 {len(source)}개, 헤더 {used_header}행")
     # 신규 통합 파일의 Trial 시트만 평가. 보류/오류는 참고용이며 중복 집계하지 않는다.
     with pd.ExcelFile(args.trials, engine="openpyxl") as book:
@@ -527,8 +495,6 @@ def main():
     with TemporaryDirectory(dir=args.output.resolve().parent) as report_dir, TemporaryDirectory(dir=codes_output.resolve().parent) as codes_dir:
         report_tmp = Path(report_dir) / "report.xlsx"
         codes_tmp = Path(codes_dir) / "codes.xlsx"
-        if missing_count is not None:
-            summary.loc[summary["지표"] == "미존재컬럼 시트 제외 건수", "값"] = missing_count
         write_report(report_tmp, summary, pd.DataFrame(stats), details, review, manual, matrix, pairs)
         write_code_outputs(report_tmp, codes_tmp, rows, issues, candidate_count, codes_output.name)
         created = []
@@ -694,4 +660,3 @@ def write_code_outputs(report_path, codes_path, rows, issues, candidate_count, c
 
 if __name__ == "__main__":
     main()
-
