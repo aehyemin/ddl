@@ -2,6 +2,14 @@
 # python iter1_merge_diagnose.py "원본폴더" "01_ITER1_취합.xlsx" --table "TABLE_NAME"
 import argparse
 import importlib.util
+import time
+from bisect import bisect_right
+from itertools import islice, chain
+from types import SimpleNamespace
+from zipfile import ZipFile
+from xml.etree import ElementTree as ET
+from openpyxl.worksheet.cell_range import CellRange
+from openpyxl.utils import get_column_letter
 from collections import Counter
 from pathlib import Path
 from openpyxl import Workbook, load_workbook
@@ -12,6 +20,67 @@ def load_merge():
     spec=importlib.util.spec_from_file_location("iter1_merge_diagnostic_base",p)
     m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
     return m
+
+def sheet_metadata(path,ws):
+    # Read merge ranges and formula text directly from the worksheet XML.
+    # No second openpyxl normal-mode workbook or full in-memory cell grid.
+    merges=[];formulas={}
+    tags="{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    with ZipFile(path) as z, z.open(ws._worksheet_path.lstrip("/")) as fp:
+        for _,el in ET.iterparse(fp,events=("end",)):
+            if el.tag==tags+"c":
+                f=el.find(tags+"f")
+                if f is not None and el.get("r"):
+                    formulas[el.get("r")]="="+(f.text or "[shared/array formula]")
+                el.clear()
+            elif el.tag==tags+"mergeCell":
+                merges.append(CellRange(el.get("ref")))
+                el.clear()
+            elif el.tag==tags+"row":
+                el.clear()
+    return merges,formulas
+
+def stream_input(ws,merges,m,header_row,iteration_column):
+    if ws.max_row is None or ws.max_column is None:
+        ws.calculate_dimension(force=True)
+    nrow,ncol=ws.max_row,ws.max_column
+    header_count=min(nrow,header_row if header_row is not None else 10)
+    rows=enumerate(ws.iter_rows(max_col=ncol),1)
+    prefix=list(islice(rows,header_count))
+    class HeaderView:
+        max_row=nrow
+        max_column=ncol
+        def cell(self,r,c):
+            if 1<=r<=len(prefix) and 1<=c<=ncol:
+                return prefix[r-1][1][c-1]
+            return SimpleNamespace(value=None)
+    h,mp=m.detect_header(HeaderView(),merges,header_row,iteration_column)
+    # Build column intervals for merged cells, avoiding scanning every merge per blank.
+    index={}
+    for col in set(mp.values()):
+        ranges=sorted((r.min_row,r.max_row,r.min_col) for r in merges if r.min_col<=col<=r.max_col)
+        index[col]=([r[0] for r in ranges],ranges)
+    needed={ (r.min_row,r.min_col) for r in merges if any(r.min_col<=col<=r.max_col for col in mp.values()) }
+    anchors_by_row={}
+    for r,c in needed: anchors_by_row.setdefault(r,[]).append(c)
+    cache={}
+    def anchor(row,col):
+        starts,ranges=index[col]
+        idx=bisect_right(starts,row)-1
+        if idx>=0:
+            start,end,ac=ranges[idx]
+            if row<=end:return start,ac
+        return row,col
+    def consume():
+        for i,cells in chain(prefix,rows):
+            for col in anchors_by_row.get(i,[]):
+                cache[(i,col)]=cells[col-1].value
+            if i<=h:continue
+            def value(col):
+                v=cells[col-1].value
+                return v if v is not None else cache.get(anchor(i,col))
+            yield i,cells,value,anchor
+    return h,mp,consume()
 
 def main():
     ap=argparse.ArgumentParser(description="Explain a missing ITER1 table using current merge logic; never edit sources")
@@ -38,8 +107,9 @@ def main():
         return bool(tv and (tv==want or tv.rsplit(".",1)[-1]==want.rsplit(".",1)[-1])
                     and (not a.system or norm(system)==norm(a.system)))
     def fill_text(cell):
-        if cell.fill.patternType!="solid": return ""
-        color=cell.fill.fgColor
+        fill=getattr(cell,"fill",None)
+        if fill is None or fill.patternType!="solid": return ""
+        color=fill.fgColor
         return str(color.type)+":"+str(color.value)+(f" tint={color.tint}" if color.tint else "")
     def safe_repr(x): return repr(x)
     paths=sorted(p.resolve() for p in a.source.glob("*.xlsx") if not p.name.startswith("~$")) if a.source.is_dir() else [a.source.resolve()]
@@ -64,44 +134,51 @@ def main():
                 actual.setdefault(key(r),[]).append(i)
     finally: with_book.close()
     raw=[];valid=[];files=[]
+    started=time.monotonic()
     for path in paths:
-        wb=None;fw=None;file_raw=[];file_valid=[]
+        wb=None;file_raw=[];file_valid=[]
+        t=time.monotonic()
+        print(f"읽는 중: {path.name}",flush=True)
         try:
-            wb=load_workbook(path,data_only=True)
+            wb=load_workbook(path,data_only=True,read_only=True)
             if a.sheet>len(wb.worksheets): raise ValueError("원본 시트 없음")
-            ws=wb.worksheets[a.sheet-1];merges=m.merged_lookup(ws)
-            h,mp=m.detect_header(ws,merges,a.header_row,a.iteration_column)
-            for i in range(h+1,ws.max_row+1):
-                table=m.read_cell(ws,i,mp["Table"],merges)
-                system=m.read_cell(ws,i,mp["Schema"],merges)
+            ws=wb.worksheets[a.sheet-1]
+            merges,formulas=sheet_metadata(path,ws)
+            h,mp,stream=stream_input(ws,merges,m,a.header_row,a.iteration_column)
+            for i,cells,value,anchor in stream:
+                if (i-h)%5000==0: print(f"  {path.name}: {i-h}행 확인",flush=True)
+                table=value(mp["Table"])
+                system=value(mp["Schema"])
                 if not in_scope(table,system): continue
-                if all(m.blank(ws.cell(i,j).value) for j in mp.values()): continue
-                vals={f:m.read_cell(ws,i,j,merges) for f,j in mp.items()}
+                if all(m.blank(cells[j-1].value) for j in mp.values()): continue
+                vals={f:value(j) for f,j in mp.items()}
                 rec={**vals,"원본파일":path.name,"원본경로":str(path),"원본시트":ws.title,"원본행":i}
-                if fw is None: fw=load_workbook(path,data_only=False)
-                fws=fw.worksheets[a.sheet-1]
-                original_iter=m.read_cell(fws,i,mp["Iteration"],merges)
+                ic=mp["Iteration"];coord=f"{get_column_letter(ic)}{i}"
+                ar,ac=anchor(i,ic)
+                original_iter=formulas.get(coord)
+                if original_iter is None and cells[ic-1].value is None:
+                    original_iter=formulas.get(f"{get_column_letter(ac)}{ar}")
+                if original_iter is None: original_iter=vals["Iteration"]
                 if not m.iter_one(vals["Iteration"]): status="Iteration 1 필터 제외"
                 elif any(m.blank(vals[k]) for k in m.KEYS): status="식별키 공란 오류"
                 else:
                     status="취합 입력"
                     file_valid.append(rec)
-                fills=[f"{ws.cell(i,j).coordinate}={fill_text(ws.cell(i,j))}" for j in range(mp["Table"],max(mp.values())+1) if fill_text(ws.cell(i,j))]
+                fills=[f"{get_column_letter(j)}{i}={fill_text(cells[j-1])}" for j in range(mp["Table"],max(mp.values())+1) if fill_text(cells[j-1])]
                 file_raw.append({**rec,"원본 필터 결과":status,
                     "Iteration 실제 Python 값":safe_repr(vals["Iteration"]),
                     "Iteration 원본 입력/수식":safe_repr(original_iter),
                     "Iteration 수식 셀": "Y" if isinstance(original_iter,str) and original_iter.startswith("=") else "N",
-                    "Table 배경":fill_text(ws.cell(i,mp["Table"])),
+                    "Table 배경":fill_text(cells[mp["Table"]-1]),
                     "Table 이후 직접 채우기":", ".join(fills),
                     "현재 취합 행":", ".join(map(str,actual.get(key(rec),[])))})
             raw.extend(file_raw);valid.extend(file_valid)
             files.append({"원본파일":path.name,"처리":"정상","헤더행":h,"발견행":len(file_raw),"취합 입력행":len(file_valid)})
-            print(f"{path.name}: 발견 {len(file_raw)} / 취합입력 {len(file_valid)}",flush=True)
+            print(f"{path.name}: 발견 {len(file_raw)} / 취합입력 {len(file_valid)} / {time.monotonic()-t:.1f}s",flush=True)
         except Exception as e:
             files.append({"원본파일":path.name,"처리":"실패","오류":str(e)})
             print(f"{path.name}: 실패 {e}",flush=True)
         finally:
-            if fw: fw.close()
             if wb: wb.close()
     clean,conflicts,dups,provenance,*_=m.merge_records(valid,a.case_sensitive)
     expected={key(r) for r in clean}
@@ -144,5 +221,5 @@ def main():
         raise
     finally: book.close()
     for k,v in stats: print(f"{k}: {v}")
-    print(f"저장: {a.output}")
+    print(f"저장: {a.output} / 전체 {time.monotonic()-started:.1f}s")
 if __name__=="__main__": main()

@@ -2,6 +2,7 @@
 # python 2026-12-21_exclude_tables.py "후보.xlsx" "수집제외목록.xlsx" --output "최종.xlsx"
 # 관리 목록 3번 시트: 시스템/테이블명/수집 여부(대상, 제외). No DB/LLM.
 import argparse
+import time
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -112,8 +113,9 @@ def read_list(path,spec,header,case_sensitive,erp_as_sap):
         merges=list(ws.merged_cells.ranges)
         source=defaultdict(list)
         errors=[]
-        for i in range(h+1,ws.max_row+1):
-            if all(blank(c.value) for c in ws[i]):
+        last_row,last_col=ws.max_row,ws.max_column
+        for i,cells in enumerate(ws.iter_rows(min_row=h+1,max_row=last_row,max_col=last_col),h+1):
+            if all(blank(c.value) for c in cells):
                 continue
             system,table,status=(effective(ws,i,j,merges) for j in (sc,tc,fc))
             status=str(status or "").strip()
@@ -187,8 +189,10 @@ def filter_workbook(wb,exclusions,selected,case_sensitive,erp_as_sap):
         merges=list(src.merged_cells.ranges)
         before=removed=kept=bad=0
         tables_before=set(); tables_after=set(); tables_removed=set()
-        for i in range(h+1,src.max_row+1):
-            cells=list(src[i])
+        last_row,last_col=src.max_row,src.max_column
+        for i,cells in enumerate(src.iter_rows(min_row=h+1,max_row=last_row,max_col=last_col),h+1):
+            if (i-h)%2000==0 or i==last_row:
+                print(f"수집제외 비교: {i-h}/{last_row-h}행",flush=True)
             if all(blank(c.value) for c in cells):
                 continue
             values=[c.value for c in cells]; formats=[c.number_format for c in cells]
@@ -262,6 +266,7 @@ def main():
     ap.add_argument("--case-sensitive",action="store_true")
     ap.add_argument("--erp-as-sap",action="store_true",help="ERP와 SAP를 같은 시스템으로 비교(필요한 경우만)")
     args=ap.parse_args()
+    started=time.monotonic()
     if args.sheet and args.all_sheets:
         ap.error("--sheet와 --all-sheets는 동시에 지정하지 마세요.")
     if any(v is not None and v<1 for v in (args.header_row,args.exclude_header_row)):
@@ -273,7 +278,9 @@ def main():
     for p in (args.output,audit):
         if p.suffix.lower()!=".xlsx" or p.exists():
             ap.error(f"새 .xlsx 출력 파일명을 지정하세요: {p}")
+    print('수집목록 읽는 중...',flush=True)
     exclusions, decisions, list_errors, list_stats, list_unique, list_duplicates=read_list(args.exclusion,args.exclude_sheet,args.exclude_header_row,args.case_sensitive,args.erp_as_sap)
+    print('취합 엑셀 읽는 중...',flush=True)
     source=load_workbook(args.source,data_only=True)
     try:
         selected=select_sheets(source,args.sheet,args.all_sheets,args.header_row)
@@ -293,6 +300,7 @@ def main():
         write_records(log,"06_관리목록판정",["시스템","테이블명","목록 행번호","수집 여부 원본값","판정","목록 행수"],decisions)
         write_records(log,"07_관리목록키오류",["시스템","테이블명","목록 행번호","수집 여부","오류"],list_errors)
         log._sheets.sort(key=lambda w:(not w.title[:2].isdigit(),w.title))
+        print('제외 결과 저장 중...',flush=True)
         created=[]
         try:
             save_verified(out,args.output,created)
@@ -305,7 +313,7 @@ def main():
     finally:
         source.close()
     print(f"완료: 제외 테이블 {t}개, 제외 행 {n}개 / {args.output} / {audit}")
-    print(f"관리 목록: 대상 {list_stats['대상']} / 제외 {list_stats['제외']} / 검토 {list_stats['검토 필요']} / 미기입 {list_stats['미기입']} / 키오류 {len(list_errors)}")
+    print(f"관리 목록: 대상 {list_stats['대상']} / 제외 {list_stats['제외']} / 검토 {list_stats['검토 필요']} / 미기입 {list_stats['미기입']} / 키오류 {len(list_errors)} / {time.monotonic()-started:.1f}s",flush=True)
 
 if __name__=="__main__":
     main()

@@ -2,6 +2,13 @@
 # python 2026-12-21_iter1_merge.py "ITER1_원본" --output "ITER1_취합.xlsx"
 # Workbook 2nd sheet, detect actual header among first 10 rows.
 import argparse
+import time
+from bisect import bisect_right
+from itertools import islice, chain
+from types import SimpleNamespace
+from xml.etree import ElementTree as ET
+from openpyxl.worksheet.cell_range import CellRange
+from openpyxl.cell import WriteOnlyCell
 import re
 import unicodedata
 from collections import Counter, defaultdict
@@ -93,23 +100,78 @@ def iter_one(value):
     s = re.sub(r"[\s_-]+", "", str(value or "")).casefold()
     return s in ("iteration1", "iter1", "1", "1.0")
 
+def stream_merges(path,ws):
+    merges=[]
+    tags="{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    with ZipFile(path) as z,z.open(ws._worksheet_path.lstrip("/")) as fp:
+        for _,el in ET.iterparse(fp,events=("end",)):
+            if el.tag==tags+"mergeCell":
+                merges.append(CellRange(el.get("ref")))
+                el.clear()
+            elif el.tag in (tags+"c",tags+"row"):
+                el.clear()
+    return merges
+
+def stream_input(ws,merges,header_row,iteration_column):
+    if ws.max_row is None or ws.max_column is None:
+        ws.calculate_dimension(force=True)
+    nrow,ncol=ws.max_row,ws.max_column
+    header_count=min(nrow,header_row if header_row is not None else 10)
+    rows=enumerate(ws.iter_rows(max_col=ncol),1)
+    prefix=list(islice(rows,header_count))
+    class HeaderView:
+        max_row=nrow
+        max_column=ncol
+        def cell(self,r,c):
+            if 1<=r<=len(prefix) and 1<=c<=ncol:
+                return prefix[r-1][1][c-1]
+            return SimpleNamespace(value=None)
+    h,mp=detect_header(HeaderView(),merges,header_row,iteration_column)
+    # Build column intervals for merged cells, avoiding scanning every merge per blank.
+    index={}
+    for col in set(mp.values()):
+        ranges=sorted((r.min_row,r.max_row,r.min_col) for r in merges if r.min_col<=col<=r.max_col)
+        index[col]=([r[0] for r in ranges],ranges)
+    needed={ (r.min_row,r.min_col) for r in merges if any(r.min_col<=col<=r.max_col for col in mp.values()) }
+    anchors_by_row={}
+    for r,c in needed: anchors_by_row.setdefault(r,[]).append(c)
+    cache={}
+    def anchor(row,col):
+        starts,ranges=index[col]
+        idx=bisect_right(starts,row)-1
+        if idx>=0:
+            start,end,ac=ranges[idx]
+            if row<=end:return start,ac
+        return row,col
+    def consume():
+        for i,cells in chain(prefix,rows):
+            for col in anchors_by_row.get(i,[]):
+                cache[(i,col)]=cells[col-1].value
+            if i<=h:continue
+            def value(col):
+                v=cells[col-1].value
+                return v if v is not None else cache.get(anchor(i,col))
+            yield i,cells,value,anchor
+    return h,mp,consume()
+
 def parse_file(path, sheet_num, header_row, iteration_column):
-    wb = load_workbook(path, data_only=True)
+    wb = load_workbook(path, data_only=True, read_only=True)
     try:
         if "01_취합요약" in wb.sheetnames and "02_취합결과" in wb.sheetnames:
             raise ValueError("이 프로그램의 기존 취합 산출물입니다. 원본 파일만 사용하세요.")
         if sheet_num > len(wb.worksheets):
             raise ValueError(f"{sheet_num}번 시트 없음")
         ws = wb.worksheets[sheet_num-1]
-        merges = merged_lookup(ws)
-        h, mapping = detect_header(ws, merges, header_row, iteration_column)
+        merges = stream_merges(path,ws)
+        h, mapping, stream = stream_input(ws, merges, header_row, iteration_column)
         stats = Counter()
         valid, bad = [], []
-        for i in range(h+1, ws.max_row+1):
+        for i,cells,value,_ in stream:
             # Entirely empty physical rows should not become records via merged cells.
-            if all(blank(ws.cell(i,j).value) for j in mapping.values()):
+            if (i-h)%5000==0: print(f'  {path.name}: {i-h}행 읽음',flush=True)
+            if all(blank(cells[j-1].value) for j in mapping.values()):
                 continue
-            values = {f: read_cell(ws,i,j,merges) for f,j in mapping.items()}
+            values = {f: value(j) for f,j in mapping.items()}
             stats["읽은 행"] += 1
             if not iter_one(values["Iteration"]):
                 stats["Iteration 1 외(공란 포함)"] += 1
@@ -345,6 +407,29 @@ def write_sheet(wb, title, headers, records):
         ws.column_dimensions[get_column_letter(j)].width = 35 if h in ("Table 설명","Column 설명","비고","Default","충돌컬럼","오류") else 22
     return ws
 
+def write_sheet_fast(wb,title,headers,records):
+    print(f"시트 저장 준비: {title} ({len(records)}행)",flush=True)
+    ws=wb.create_sheet(title)
+    ws.freeze_panes="A2"
+    ws.auto_filter.ref=f"A1:{get_column_letter(len(headers))}{len(records)+1}"
+    for j,h in enumerate(headers,1):
+        ws.column_dimensions[get_column_letter(j)].width=35 if h in ("Table 설명","Column 설명","비고","Default","충돌컬럼","오류") else 22
+    head=[]
+    for h in headers:
+        c=WriteOnlyCell(ws,value=h);c.data_type="s"
+        c.fill=PatternFill("solid",fgColor="24476A");c.font=Font(bold=True,color="FFFFFF")
+        head.append(c)
+    ws.append(head)
+    for item in records:
+        vals=[]
+        for h in headers:
+            v=item.get(h)
+            if isinstance(v,str):
+                c=WriteOnlyCell(ws,value=v);c.data_type="s";vals.append(c)
+            else: vals.append(v)
+        ws.append(vals)
+    return ws
+
 def main():
     ap = argparse.ArgumentParser(description="ITER1 다중 Excel 통합/중복/충돌 검사")
     ap.add_argument("inputs", nargs="+", type=Path, help="원본 폴더 또는 개별 xlsx 파일들")
@@ -354,6 +439,7 @@ def main():
     ap.add_argument("--iteration-column",help="Iteration 헤더명이 다를 때 실제 이름")
     ap.add_argument("--case-sensitive",action="store_true",help="식별키 대소문자 구분")
     args = ap.parse_args()
+    started=time.monotonic()
     if args.sheet<1 or args.header_row is not None and args.header_row<1:
         ap.error("시트와 헤더 행 번호는 1 이상이어야 합니다.")
     if args.output.suffix.lower()!=".xlsx" or args.output.exists():
@@ -373,12 +459,14 @@ def main():
         ap.error("출력과 입력 경로 중복")
     records, bad, stats = [], [], []
     for p in paths:
+        print(f'읽는 중: {p.name}',flush=True)
         try:
             v,b,s = parse_file(p,args.sheet,args.header_row,args.iteration_column)
         except Exception as e:
             raise ValueError(f"{p.name}: {e}") from e
         records.extend(v); bad.extend(b); stats.append(s)
         print(f"{p.name}: Iteration 1 {s['Iteration 1']}행 / 키오류 {len(b)}행")
+    print('중복 통합 및 충돌 검토 중...',flush=True)
     clean, conflicts, duplicates, provenance, unique, conflict_count, unresolved, supplemented, date_keys, resolved_table_desc, majority_resolved, vote_audit = merge_records(records,args.case_sensitive)
     metrics = [
         ("입력 파일 수",len(paths)), ("읽은 행",sum(s["읽은 행"] for s in stats)),
@@ -408,18 +496,19 @@ def main():
     metrics.extend([("ITER1 입력 시스템 수",len(sys_rows)),
                     ("ITER1 입력 고유 테이블 수",sum(i["ITER1 입력 고유 테이블 수"] for i in sys_rows)),
                     ("취합 완료 고유 테이블 수",sum(i["취합 완료 고유 테이블 수"] for i in sys_rows))])
-    wb=Workbook(); wb.remove(wb.active)
-    summary=write_sheet(wb,"01_취합요약",["항목","값"],[{"항목":k,"값":v} for k,v in metrics])
+    wb=Workbook(write_only=True)
+    summary=write_sheet_fast(wb,"01_취합요약",["항목","값"],[{"항목":k,"값":v} for k,v in metrics])
     # Second worksheet merges nonblank fields; unresolved keys are kept in conflict sheet.
-    write_sheet(wb,"02_취합결과",FIELDS,clean)
+    write_sheet_fast(wb,"02_취합결과",FIELDS,clean)
     source_cols=["원본파일","원본시트","원본행"]
-    write_sheet(wb,"03_충돌검토",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","다수결범위","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],conflicts)
-    write_sheet(wb,"04_중복내역",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","다수결범위","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],duplicates)
-    write_sheet(wb,"05_입력오류",FIELDS+source_cols+["오류"],bad)
-    write_sheet(wb,"06_파일별통계",["원본파일","원본시트","헤더행","읽은 행","Iteration 1 외(공란 포함)","Iteration 1","식별키 오류"],stats)
-    write_sheet(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","다수결범위","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],provenance)
-    write_sheet(wb,"08_시스템별수집",["시스템","ITER1 입력 고유 테이블 수","취합 완료 고유 테이블 수","취합 결과 없는 테이블 수","취합 컬럼 수"],sys_rows)
-    write_sheet(wb,"09_Table설명투표",["Schema","Table","설명 비교값","득표","비공란 파일수","파일 내 충돌 기권","과반수","득표 원본파일"],vote_audit)
+    write_sheet_fast(wb,"03_충돌검토",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","다수결범위","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],conflicts)
+    write_sheet_fast(wb,"04_중복내역",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","다수결범위","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],duplicates)
+    write_sheet_fast(wb,"05_입력오류",FIELDS+source_cols+["오류"],bad)
+    write_sheet_fast(wb,"06_파일별통계",["원본파일","원본시트","헤더행","읽은 행","Iteration 1 외(공란 포함)","Iteration 1","식별키 오류"],stats)
+    write_sheet_fast(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","다수결채택","다수결범위","Table설명_과반수득표","다수결설명출처","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],provenance)
+    write_sheet_fast(wb,"08_시스템별수집",["시스템","ITER1 입력 고유 테이블 수","취합 완료 고유 테이블 수","취합 결과 없는 테이블 수","취합 컬럼 수"],sys_rows)
+    write_sheet_fast(wb,"09_Table설명투표",["Schema","Table","설명 비교값","득표","비공란 파일수","파일 내 충돌 기권","과반수","득표 원본파일"],vote_audit)
+    print('최종 엑셀 저장 및 검증 중...',flush=True)
     made=False
     try:
         with args.output.open("xb") as f:
@@ -440,7 +529,7 @@ def main():
         raise
     finally:
         wb.close()
-    print(f"완료: {args.output} / 고유후보 {unique} / 취합 {len(clean)} / 공란보완 {supplemented} / 충돌 {conflict_count} / 미확정 {unresolved} / 키오류 {len(bad)}")
+    print(f"완료: {args.output} / 고유후보 {unique} / 취합 {len(clean)} / 공란보완 {supplemented} / 충돌 {conflict_count} / 미확정 {unresolved} / 키오류 {len(bad)} / {time.monotonic()-started:.1f}s",flush=True)
 
 if __name__ == "__main__":
     main()
