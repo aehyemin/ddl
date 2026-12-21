@@ -3,6 +3,7 @@
 # Workbook 2nd sheet, detect actual header among first 10 rows.
 import argparse
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -151,6 +152,10 @@ def comparable(r, f):
     v = r[f]
     if blank(v):
         return ""
+    if f in ("Table 설명", "Column 설명"):
+        # 비교에만 사용. 원본 작성 문자열 및 결과값을 바꾸지 않는다.
+        value=unicodedata.normalize("NFC",str(v)).replace("\u200b","").replace("\ufeff","")
+        return re.sub(r"\s+"," ",value).strip()
     if f in ("Create Date", "Modifiy Date"):
         dt = parse_modified(v)
         if dt is not None:
@@ -173,7 +178,7 @@ def merge_records(records, case_sensitive=False):
     priority_fields = ("Column 순서", "Column 설명", "Data Type")
     for rows in grouped.values():
         # 값이 가장 많이 채워진 원본 행을 대표로 사용. 동률은 입력 순서.
-        rep = max(range(len(rows)),key=lambda i:sum(not blank(rows[i][f]) for f in priority_fields))
+        rep = max(range(len(rows)),key=lambda i:sum(bool(comparable(rows[i],f)) for f in priority_fields))
         order = [rep]+[i for i in range(len(rows)) if i!=rep]
         combined = {f: rows[rep][f] for f in KEYS}
         combined["Iteration"] = "Iteration 1"
@@ -181,12 +186,13 @@ def merge_records(records, case_sensitive=False):
         used[rep].extend(KEYS)
         difference, unresolved_fields, fill_fields, date_difference, auto_fields = [], [], [], [], []
         # Table 설명만 채운 행보다 실제 컬럼 메타데이터를 작성한 행을 우선한다.
-        # Data Type이 기입된 원본 행이 정확히 하나이고, 다른 행보다 내용도 많을 때만 자동 채택.
-        scores = [sum(not blank(r[f]) for f in priority_fields) for r in rows]
-        typed = [i for i,r in enumerate(rows) if not blank(r["Data Type"])]
-        authoritative = typed[0] if len(typed)==1 and all(scores[typed[0]]>scores[j] for j in range(len(rows)) if j!=typed[0]) else None
+        # Data Type이 없더라도 유일하게 가장 많은 핵심 컬럼정보가 작성된 행은 우선 채택 가능.
+        scores = [sum(bool(comparable(r,f)) for f in priority_fields) for r in rows]
+        high = max(scores)
+        best = [i for i,score in enumerate(scores) if score==high]
+        authoritative = best[0] if high>0 and len(best)==1 else None
         for f in content_fields:
-            present = [i for i in order if not blank(rows[i][f])]
+            present = [i for i in order if comparable(rows[i],f)!=""]
             if not present:
                 combined[f] = None
                 continue
@@ -237,6 +243,9 @@ def merge_records(records, case_sensitive=False):
                         "충돌컬럼":", ".join(difference),
                         "미확정컬럼":", ".join(unresolved_fields),
                         "자동해결컬럼":", ".join(auto_fields),
+                        "작성충실도":scores[i],
+                        "충돌값_원문표기":"; ".join(f"{f}={repr(r[f])[:1000]}" for f in difference),
+                        "충돌값_비교표기":"; ".join(f"{f}={repr(comparable(r,f))[:1000]}" for f in difference),
                         "공란보완컬럼":", ".join(fill_fields),
                         "날짜차이컬럼":", ".join(date_difference),
                         "채택값출처컬럼":", ".join(used[i]) if not unresolved_fields else ""}
@@ -336,11 +345,11 @@ def main():
     # Second worksheet merges nonblank fields; unresolved keys are kept in conflict sheet.
     write_sheet(wb,"02_취합결과",FIELDS,clean)
     source_cols=["원본파일","원본시트","원본행"]
-    write_sheet(wb,"03_충돌검토",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],conflicts)
-    write_sheet(wb,"04_중복내역",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],duplicates)
+    write_sheet(wb,"03_충돌검토",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],conflicts)
+    write_sheet(wb,"04_중복내역",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],duplicates)
     write_sheet(wb,"05_입력오류",FIELDS+source_cols+["오류"],bad)
     write_sheet(wb,"06_파일별통계",["원본파일","원본시트","헤더행","읽은 행","Iteration 1 외(공란 포함)","Iteration 1","식별키 오류"],stats)
-    write_sheet(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],provenance)
+    write_sheet(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","작성충실도","충돌값_원문표기","충돌값_비교표기","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],provenance)
     write_sheet(wb,"08_시스템별수집",["시스템","ITER1 입력 고유 테이블 수","취합 완료 고유 테이블 수","취합 결과 없는 테이블 수","취합 컬럼 수"],sys_rows)
     made=False
     try:
