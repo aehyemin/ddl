@@ -13,7 +13,7 @@ from lfx.schema import DataFrame
 
 class ReadExcelComponent(Component):
     display_name = "ITER1 Read Excel"
-    description = "Excel Sheet Reader"
+    description = "ITER1 조회대상 또는 수집 필터링 완료된 취합결과 시트를 읽습니다."
     icon = "file-spreadsheet"
     name = "ITER1ReadExcel"
 
@@ -56,32 +56,54 @@ class ReadExcelComponent(Component):
         if self.max_rows < 0:
             raise ValueError("행 개수는 0 이상이어야 합니다.")
 
-        df = pd.read_excel(
-            self.excel_file,
-            sheet_name=self.sheet_number - 1,
-            keep_default_na=False,
-            dtype=str,
-            header=0,
-        )
+        # Preserve duplicate headers to detect ambiguity before pandas renames them.
+        with pd.ExcelFile(self.excel_file) as book:
+            if self.sheet_number > len(book.sheet_names):
+                raise ValueError(f"Sheet Number 범위 초과: 총 {len(book.sheet_names)}개")
+            title = book.sheet_names[self.sheet_number - 1]
+            if title.startswith(("제외행_", "검토중단")) or "검토중단" in book.sheet_names:
+                raise ValueError("제외행 또는 검토중단 파일입니다. 수집 대상 검토를 완료하세요.")
+            raw = book.parse(title, header=None, dtype=str, keep_default_na=False)
+        if raw.empty:
+            raise ValueError(f"{title}: 빈 시트입니다.")
 
-        df.columns = df.columns.str.strip()
+        def norm(value):
+            return "".join(str(value).replace("\ufeff","").replace("\u200b","").split()).casefold()
 
-        df["원본행번호"] = df.index + 2
+        headers = [norm(v) for v in raw.iloc[0]]
+        def find(label, aliases, required=False):
+            hits = [i for i, v in enumerate(headers) if v in aliases]
+            if len(hits) > 1:
+                raise ValueError(f"{title}: {label} 헤더 중복. 열 번호 {[i+1 for i in hits]}")
+            if not hits and required:
+                raise ValueError(f"{title}: {label} 헤더 없음. 첫 행과 Sheet Number를 확인하세요.")
+            return hits[0] if hits else None
 
+        cols = {
+            "No": find("No", ("no","no.")),
+            "시스템": find("Schema 또는 시스템", ("schema","시스템"), True),
+            "테이블": find("Table 또는 테이블", ("table","테이블"), True),
+            "컬럼": find("실제 영문 컬럼명(Column 또는 컬럼)", ("column","columnname","컬럼","컬럼명"), True),
+            "Column 설명": find("Column 설명", ("column설명","컬럼설명"), True),
+            "데이터값": find("데이터값", ("데이터값",)),
+            "고유값 개수": find("고유값 개수", ("고유값개수",)),
+        }
+        rows = raw.iloc[1:].copy()
+        rows = rows.loc[rows.ne("").any(axis=1)]
+        df = pd.DataFrame(index=rows.index)
+        for label, pos in cols.items():
+            df[label] = rows.iloc[:, pos] if pos is not None else ""
+        if cols["No"] is None:
+            df["No"] = [str(i) for i in range(1, len(df)+1)]
+        df["원본행번호"] = rows.index + 1
+        for label in ("No","시스템","테이블","컬럼","Column 설명"):
+            df[label] = df[label].str.strip()
         if self.skip_classified:
-            if "공통코드여부" not in df.columns:
-                raise ValueError(
-                    "공통코드여부 컬럼을 찾을 수 없습니다."
-                )
-            df = df[
-                df["공통코드여부"].str.strip() == ""
-            ]
-
+            flag = find("공통코드여부 (없으면 Skip Classified OFF)", ("공통코드여부",), True)
+            df = df.loc[rows.iloc[:,flag].str.strip().eq("")]
         if self.max_rows > 0:
             df = df.head(self.max_rows)
-
-        df = df.reset_index(drop=True)
-
-        self.status = f"Loaded: {len(df)} rows"
-
-        return DataFrame(df)
+        if df.empty:
+            raise ValueError(f"{title}: 읽을 데이터 행이 없습니다.")
+        self.status = f"{title} / {len(df)}행 / No " + ("자동 생성" if cols["No"] is None else "유지")
+        return DataFrame(df.reset_index(drop=True))
