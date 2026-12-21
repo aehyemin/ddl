@@ -23,7 +23,7 @@ def main():
     if a.raw:
         if src.is_dir() and (a.exclusion.resolve().parent==src or out==src):
             raise ValueError("Keep raw folder separate from exclusion and outputs")
-        merged=out/"ITER1_취합.xlsx"
+        merged=out/"01_ITER1_취합.xlsx"
         run([HERE/"2026-12-21_iter1_merge.py",src,"--output",merged])
         src=merged
     wb=load_workbook(src,read_only=True,data_only=True)
@@ -32,38 +32,67 @@ def main():
         summary=dict((r[0],r[1]) for r in wb["01_취합요약"].values if len(r)>=2) if "01_취합요약" in wb.sheetnames else {}
         if (int(summary.get("작성값 미확정 후보",0)) or int(summary.get("식별키 오류 행",0))) and not a.reviewed:
             raise ValueError("Merge has unresolved/key errors. Review and complete 02_취합결과, then rerun without --raw and with --reviewed.")
+        if a.reviewed and summary.get("고유 후보 수") is not None:
+            merged_rows=sum(1 for row in list(wb["02_취합결과"].values)[1:] if any(v is not None and str(v).strip() for v in row))
+            if merged_rows < int(summary["고유 후보 수"]):
+                raise ValueError("Reviewed merge still has missing rows: add one resolved row per key to 02_취합결과")
     finally: wb.close()
-    target=out/"ITER1_조회대상.xlsx"
-    audit=out/"ITER1_수집제외내역.xlsx"
-    filtered=out/"ITER1_수집대상.xlsx"
-    if any(p.exists() for p in (target,audit,filtered)): raise FileExistsError("Use a new --output-dir")
-    cmd=[HERE/"2026-12-21_exclude_tables.py",src,a.exclusion,"--sheet","02_취합결과","--output",filtered,"--audit",audit]
-    if a.erp_as_sap: cmd.append("--erp-as-sap")
-    if a.exclude_header_row: cmd.extend(["--exclude-header-row",a.exclude_header_row])
-    run(cmd)
-    # Stop on ambiguous/invalid management rows, never silently call DB for them.
-    aw=load_workbook(audit,read_only=True,data_only=True)
-    try:
-        decision_rows=list(aw["06_관리목록판정"].values)
-        if any(r[4] in ("검토 필요","미기입") for r in decision_rows[1:]) or aw["07_관리목록키오류"].max_row>1:
-            raise ValueError("Exclusion list needs review; inspect audit before DB query")
-    finally: aw.close()
-    wb=load_workbook(filtered,read_only=True,data_only=True)
-    dst=Workbook();ws=dst.active;ws.title="조회대상";ws.append(HEADERS)
-    try:
-        rows=iter(wb["02_취합결과"].values);h=list(next(rows));ix=[h.index(k) for k in ("Schema","Table","Column","Column 설명")]
-        seen=set()
-        for row in rows:
-            values=[str(row[i]).strip() if row[i] is not None else "" for i in ix]
-            key=tuple(v.casefold() for v in values[:3])
-            if not all(key) or key in seen: raise ValueError("Blank/duplicate source key")
-            seen.add(key)
-            ws.append([len(seen),*values,"",""])
-            for cell in ws[ws.max_row]:
-                if isinstance(cell.value,str): cell.data_type="s"
-        if not seen: raise ValueError("No target columns")
-        ws.freeze_panes="A2";ws.auto_filter.ref=ws.dimensions
-        with target.open("xb") as fp: dst.save(fp)
-        print(f"Ready: {target} / {len(seen)} columns")
-    finally: wb.close();dst.close()
+    target=out/"02_ITER1_조회대상.xlsx"
+    if target.exists(): raise FileExistsError("Use a new --output-dir")
+    # 기존 제외 코드는 임시 폴더에서만 실행, 최종 파일은 한 개만 생성.
+    with tempfile.TemporaryDirectory(dir=out) as td:
+        filtered=Path(td)/"filtered.xlsx";audit=Path(td)/"audit.xlsx"
+        cmd=[HERE/"2026-12-21_exclude_tables.py",src,a.exclusion,"--sheet","02_취합결과","--output",filtered,"--audit",audit]
+        if a.erp_as_sap: cmd.append("--erp-as-sap")
+        if a.exclude_header_row: cmd.extend(["--exclude-header-row",a.exclude_header_row])
+        run(cmd)
+        aw=load_workbook(audit,read_only=True,data_only=True)
+        wb=load_workbook(filtered,read_only=True,data_only=True)
+        dst=Workbook();ws=dst.active
+        blocked=False
+        try:
+            decision_rows=list(aw["06_관리목록판정"].values)
+            blocked=any(r[4] in ("검토 필요","미기입") for r in decision_rows[1:]) or aw["07_관리목록키오류"].max_row>1 or aw["04_키오류"].max_row>1
+            def append_safe(sheet, values):
+                sheet.append(list(values))
+                for cell in sheet[sheet.max_row]:
+                    if isinstance(cell.value,str): cell.data_type="s"
+            def copy_sheet(source):
+                dest=dst.create_sheet(source.title)
+                for row in source.values: append_safe(dest,row)
+                dest.freeze_panes="A2";dest.auto_filter.ref=dest.dimensions
+            if blocked:
+                ws.title="검토중단"
+                ws.append(["제외 목록 또는 입력 키오류 검토 필요. Flow 1 실행 금지."])
+            else:
+                ws.title="조회대상";ws.append(HEADERS)
+                rows=iter(wb["02_취합결과"].values);h=list(next(rows));ix=[h.index(k) for k in ("Schema","Table","Column","Column 설명")]
+                seen=set()
+                for row in rows:
+                    values=[str(row[i]).strip() if row[i] is not None else "" for i in ix]
+                    key=tuple(v.casefold() for v in values[:3])
+                    if not all(key) or key in seen: raise ValueError("Blank/duplicate source key")
+                    seen.add(key)
+                    append_safe(ws,[len(seen),*values,"",""])
+                if not seen:
+                    blocked=True;ws.title="검토중단";ws.delete_rows(1)
+                    ws.append(["수집 대상 컬럼 없음. Flow 1 실행 금지."])
+                else:
+                    ws.freeze_panes="A2";ws.auto_filter.ref=ws.dimensions
+            copy_sheet(wb["02_취합결과"])
+            for sh in aw.worksheets: copy_sheet(sh)
+            made=False
+            try:
+                with target.open("xb") as fp:
+                    made=True;dst.save(fp)
+                check=load_workbook(target,read_only=True)
+                try:
+                    if check.sheetnames!=dst.sheetnames: raise ValueError("Output sheet verification failed")
+                finally: check.close()
+            except Exception:
+                if made: target.unlink(missing_ok=True)
+                raise
+        finally: aw.close();wb.close();dst.close()
+    if blocked: raise ValueError(f"Exclusion list needs review: {target}. Fix and use a new output directory.")
+    print(f"Ready: {target} / {len(seen)} columns")
 if __name__=="__main__": main()

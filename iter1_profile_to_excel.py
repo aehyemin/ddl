@@ -147,7 +147,7 @@ def main():
     parser.add_argument("--output",type=Path)
     args=parser.parse_args()
     folder=args.run_folder.resolve()
-    convert(folder,args.output.resolve() if args.output else folder/"ITER1_DB_Profiled.xlsx")
+    convert(folder,args.output.resolve() if args.output else folder/"03_ITER1_DB_Profiled.xlsx")
 
 if __name__=="__main__":
     main()

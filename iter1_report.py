@@ -422,18 +422,18 @@ def main():
     parser.add_argument("--source-sheet", type=int, default=2, help="원본 시트 번호(1부터 시작)")
     parser.add_argument("--source-header-row", type=int, help="원본 헤더 행 번호")
     parser.add_argument("--trial-header-row", type=int, help="Trial 헤더 행 번호(모든 Trial 공통)")
-    parser.add_argument("--sheets", nargs="+", help="평가할 Trial 시트명. 기본 전체 시트")
-    parser.add_argument("--output", type=Path, default=Path("LLM_Consistency_Report.xlsx"))
-    parser.add_argument("--codes-output", type=Path, help="공통코드 정의후보 출력 경로 (기본: 보고서 폴더의 공통코드_정의후보.xlsx)")
+    parser.add_argument("--sheets", nargs="+", help="평가할 Trial 시트명. 기본 Trial_1~Trial_3만")
+    parser.add_argument("--output", type=Path, default=Path("05_ITER1_판별보고서.xlsx"))
+    parser.add_argument("--codes-output", type=Path, help="공통코드 정의후보 출력 경로 (기본: 보고서 폴더의 06_ITER1_공통코드_정의후보.xlsx)")
     parser.add_argument("--value-separator", help="원본 데이터값 구분자 (예: 쉼표). 미지정 시 JSON 배열 또는 단일값만 자동 해석")
     parser.add_argument("--manual-report", type=Path, help="수동검토 완료된 이전 Consistency 파일")
     parser.add_argument("--checkpoint-dir", type=Path, required=True, help="Flow 1 profiles.jsonl 실행폴더")
-    parser.add_argument("--trials-ready", action="store_true", help="이미 분리/수정한 Trial 엑셀 입력")
+    parser.add_argument("--trials-ready", action="store_true", help="이전 명령과 호환되는 옵션(현재는 입력 자체가 Trial 시트)")
     args = parser.parse_args()
     for v in (args.source_sheet, args.source_header_row, args.trial_header_row):
         if v is not None and v < 1:
             parser.error("시트/헤더 행 번호는 1 이상이어야 합니다.")
-    codes_output = args.codes_output or args.output.with_name("공통코드_정의후보.xlsx")
+    codes_output = args.codes_output or args.output.with_name("06_ITER1_공통코드_정의후보.xlsx")
     inputs = {args.source.resolve(), args.trials.resolve()}
     if args.manual_report:
         inputs.add(args.manual_report.resolve())
@@ -451,19 +451,13 @@ def main():
         source, cols, used_header = read_source(book, book.sheet_names[args.source_sheet - 1],
                                                 args.source_header_row)
     print(f"원본 후보 {len(source)}개, 헤더 {used_header}행")
-    if not args.trials_ready:
-        trial_path=args.output.with_name(args.output.stem+"_Trial.xlsx")
-        if trial_path.exists() or trial_path.resolve() in inputs or trial_path.resolve() in {p.resolve() for p in outputs}:
-            parser.error("Trial 출력 경로 중복. 다른 --output 사용.")
-        subprocess.run([sys.executable,str(Path(__file__).resolve().with_name("2026-12-11_trial_splitter.py")),
-                        str(args.trials),"--trials","3","--output",str(trial_path)],check=True)
-        args.trials=trial_path
+    # 신규 통합 파일의 Trial 시트만 평가. 보류/오류는 참고용이며 중복 집계하지 않는다.
     with pd.ExcelFile(args.trials, engine="openpyxl") as book:
-        sheets = args.sheets or book.sheet_names
-        if len(sheets) < 2 or len(set(sheets)) != len(sheets):
-            parser.error("서로 다른 Trial 시트가 2개 이상 필요합니다.")
+        sheets = args.sheets or ["Trial_1","Trial_2","Trial_3"]
+        if len(sheets) != 3 or len(set(sheets)) != 3:
+            parser.error("서로 다른 Trial 시트 3개가 필요합니다.")
         if not set(sheets).issubset(book.sheet_names):
-            parser.error("지정한 Trial 시트가 존재하지 않습니다.")
+            parser.error("Trial_1~3 시트가 없습니다. ITER1 통합 Result Exporter 결과 또는 기존 분리 완료 Trial 파일을 지정하세요.")
         # 생성 열이 원본 열과 충돌하면 조용히 덮어쓰지 않고 중단.
         reserved = {"유효실행수", "미확인수", "최빈값", "AI 권고판별", "최빈판별", "안정성기반판별", "완전일치",
                     "판별불일치", "Y/N 충돌", "검토사유", "판별근거(대표)", "담당자 판별",
