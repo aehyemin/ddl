@@ -28,12 +28,27 @@ def main():
         src=merged
     wb=load_workbook(src,read_only=True,data_only=True)
     try:
-        if "02_취합결과" not in wb.sheetnames: raise ValueError("02_취합결과 missing")
+        # 정식 취합 시트 우선. 수동 정리본은 시트명이 달라도 필수 헤더로 식별.
+        required={"Schema","Table","Column","Column 설명"}
+        def valid(ws):
+            headers=list(next(ws.values,()))
+            return all(headers.count(h)==1 for h in required)
+        if "02_취합결과" in wb.sheetnames:
+            if not valid(wb["02_취합결과"]):
+                raise ValueError("02_취합결과 필수 헤더 누락/중복")
+            source_sheet="02_취합결과"
+        else:
+            candidates=[ws.title for ws in wb.worksheets if valid(ws)]
+            if len(candidates)!=1:
+                raise ValueError("취합 시트 자동 선택 실패: 필수 헤더가 있는 시트가 정확히 1개여야 합니다. 후보: "+repr(candidates))
+            source_sheet=candidates[0]
+        source_index=wb.sheetnames.index(source_sheet)+1
+        print(f"취합 시트: {source_sheet} (시트 {source_index})")
         summary=dict((r[0],r[1]) for r in wb["01_취합요약"].values if len(r)>=2) if "01_취합요약" in wb.sheetnames else {}
         if (int(summary.get("작성값 미확정 후보",0)) or int(summary.get("식별키 오류 행",0))) and not a.reviewed:
             raise ValueError("Merge has unresolved/key errors. Review and complete 02_취합결과, then rerun without --raw and with --reviewed.")
         if a.reviewed and summary.get("고유 후보 수") is not None:
-            merged_rows=sum(1 for row in list(wb["02_취합결과"].values)[1:] if any(v is not None and str(v).strip() for v in row))
+            merged_rows=sum(1 for row in list(wb[source_sheet].values)[1:] if any(v is not None and str(v).strip() for v in row))
             if merged_rows < int(summary["고유 후보 수"]):
                 raise ValueError("Reviewed merge still has missing rows: add one resolved row per key to 02_취합결과")
     finally: wb.close()
@@ -42,7 +57,7 @@ def main():
     # 기존 제외 코드는 임시 폴더에서만 실행, 최종 파일은 한 개만 생성.
     with tempfile.TemporaryDirectory(dir=out) as td:
         filtered=Path(td)/"filtered.xlsx";audit=Path(td)/"audit.xlsx"
-        cmd=[HERE/"2026-12-21_exclude_tables.py",src,a.exclusion,"--sheet","02_취합결과","--output",filtered,"--audit",audit]
+        cmd=[HERE/"2026-12-21_exclude_tables.py",src,a.exclusion,"--sheet",str(source_index),"--output",filtered,"--audit",audit]
         if a.erp_as_sap: cmd.append("--erp-as-sap")
         if a.exclude_header_row: cmd.extend(["--exclude-header-row",a.exclude_header_row])
         run(cmd)
@@ -57,8 +72,8 @@ def main():
                 sheet.append(list(values))
                 for cell in sheet[sheet.max_row]:
                     if isinstance(cell.value,str): cell.data_type="s"
-            def copy_sheet(source):
-                dest=dst.create_sheet(source.title)
+            def copy_sheet(source, title=None):
+                dest=dst.create_sheet(title or source.title)
                 for row in source.values: append_safe(dest,row)
                 dest.freeze_panes="A2";dest.auto_filter.ref=dest.dimensions
             if blocked:
@@ -66,7 +81,7 @@ def main():
                 ws.append(["제외 목록 또는 입력 키오류 검토 필요. Flow 1 실행 금지."])
             else:
                 ws.title="조회대상";ws.append(HEADERS)
-                rows=iter(wb["02_취합결과"].values);h=list(next(rows));ix=[h.index(k) for k in ("Schema","Table","Column","Column 설명")]
+                rows=iter(wb[source_sheet].values);h=list(next(rows));ix=[h.index(k) for k in ("Schema","Table","Column","Column 설명")]
                 seen=set()
                 for row in rows:
                     values=[str(row[i]).strip() if row[i] is not None else "" for i in ix]
@@ -79,7 +94,7 @@ def main():
                     ws.append(["수집 대상 컬럼 없음. Flow 1 실행 금지."])
                 else:
                     ws.freeze_panes="A2";ws.auto_filter.ref=ws.dimensions
-            copy_sheet(wb["02_취합결과"])
+            copy_sheet(wb[source_sheet], "02_취합결과")
             for sh in aw.worksheets: copy_sheet(sh)
             made=False
             try:
