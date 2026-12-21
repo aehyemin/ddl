@@ -136,9 +136,9 @@ class DBRetryProfiler(Component):
         for i,obj in enumerate(original,1):
             if obj["ordinal"]!=i or obj["profile"]["DB 조회 상태"] not in ("SUCCESS","FAILED"):
                 raise ValueError("Source checkpoint invalid")
-        failed=[obj for obj in original if obj["profile"]["DB 조회 상태"]=="FAILED"]
+        failed=[obj for obj in original if obj["profile"]["DB 조회 상태"]=="FAILED" and obj["profile"].get("DB 조회 오류")!="VALUE_TOO_LONG"]
         source_digest=digest({"manifest":manifest,"excluded":excluded,"records":original})
-        work=src/"iter1_retry_v1"
+        work=src/"iter1_retry_v2"
         work.mkdir(exist_ok=True)
         with worker_lock(work/"retry.lock"):
             return self._retry(pyodbc,work,manifest,excluded,original,failed,headers,n,timeout,source_digest)

@@ -21,6 +21,9 @@ AUTO_REASON = "샘플 기준 SQL NULL 또는 문자열 NULL 100%"
 def null_profile(p, groups):
     result = dict.fromkeys(NULL_HEADERS, "")
     result["판별 대상 여부"] = "Y"
+    if p["DB 조회 상태"] == "FAILED" and p.get("DB 조회 오류") == "VALUE_TOO_LONG":
+        result.update({"판별 대상 여부": "N", "자동 제외 사유": "VALUE_TOO_LONG"})
+        return result
     if p["DB 조회 상태"] != "SUCCESS":
         return result
     count = int(p["DB 표본 행수"])
