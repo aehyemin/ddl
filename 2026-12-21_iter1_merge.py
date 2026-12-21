@@ -166,7 +166,7 @@ def merge_records(records, case_sensitive=False):
             key = tuple(v.casefold() for v in key)
         grouped[key].append(r)
     clean, conflicts, duplicates, provenance = [], [], [], []
-    conflict_keys = unresolved = supplemented = date_keys = 0
+    conflict_keys = unresolved = supplemented = date_keys = resolved_table_desc = 0
     date_fields = ("Create Date", "Modifiy Date")
     content_fields = [f for f in FIELDS if f not in (*KEYS,"Iteration",*date_fields)]
     for rows in grouped.values():
@@ -177,7 +177,13 @@ def merge_records(records, case_sensitive=False):
         combined["Iteration"] = "Iteration 1"
         used = defaultdict(list)
         used[rep].extend(KEYS)
-        difference, fill_fields, date_difference = [], [], []
+        difference, unresolved_fields, fill_fields, date_difference, auto_fields = [], [], [], [], []
+        # Table 설명만 채운 행보다 실제 컬럼 메타데이터를 작성한 행을 우선한다.
+        # Data Type이 기입된 원본 행이 정확히 하나이고, 다른 행보다 내용도 많을 때만 자동 채택.
+        column_fields = [f for f in content_fields if f != "Table 설명"]
+        scores = [sum(not blank(r[f]) for f in column_fields) for r in rows]
+        typed = [i for i,r in enumerate(rows) if not blank(r["Data Type"])]
+        authoritative = typed[0] if len(typed)==1 and all(scores[typed[0]]>scores[j] for j in range(len(rows)) if j!=typed[0]) else None
         for f in content_fields:
             present = [i for i in order if not blank(rows[i][f])]
             if not present:
@@ -185,6 +191,12 @@ def merge_records(records, case_sensitive=False):
                 continue
             if len({comparable(rows[i],f) for i in present}) > 1:
                 difference.append(f)
+                if f == "Table 설명" and authoritative is not None and authoritative in present:
+                    combined[f] = rows[authoritative][f]
+                    used[authoritative].append(f)
+                    auto_fields.append(f)
+                    continue
+                unresolved_fields.append(f)
                 combined[f] = None
                 continue
             if len(present) < len(rows):
@@ -206,22 +218,27 @@ def merge_records(records, case_sensitive=False):
             date_keys += 1
         if difference:
             conflict_keys += 1
+        if auto_fields:
+            resolved_table_desc += 1
+        if unresolved_fields:
             unresolved += 1
             reason = "서로 다른 비공란 작성값: 수동검토"
         else:
             clean.append(combined)
-            reason = ("공란 보완" if fill_fields else
+            reason = ("작성 완료 행의 Table 설명 우선 채택" if auto_fields else
+                      "공란 보완" if fill_fields else
                       "동일 내용 중복" if len(rows)>1 else "단일 행")
         if fill_fields:
             supplemented += 1
         for i,r in enumerate(rows):
-            status = "미확정" if difference else "채택/보완" if used[i] else "미채택"
+            status = "미확정" if unresolved_fields else "채택/보완" if used[i] else "미채택"
             tracking = {"처리상태":status,"처리사유":reason,
                         "충돌컬럼":", ".join(difference),
-                        "미확정컬럼":", ".join(difference),
+                        "미확정컬럼":", ".join(unresolved_fields),
+                        "자동해결컬럼":", ".join(auto_fields),
                         "공란보완컬럼":", ".join(fill_fields),
                         "날짜차이컬럼":", ".join(date_difference),
-                        "채택값출처컬럼":", ".join(used[i]) if not difference else ""}
+                        "채택값출처컬럼":", ".join(used[i]) if not unresolved_fields else ""}
             provenance.append({**{f:r[f] for f in KEYS},
                                **{f:r[f] for f in ("원본파일","원본시트","원본행")},
                                **tracking})
@@ -229,7 +246,7 @@ def merge_records(records, case_sensitive=False):
                 duplicates.append({**r,**tracking})
             if difference:
                 conflicts.append({**r,**tracking})
-    return clean, conflicts, duplicates, provenance, len(grouped), conflict_keys, unresolved, supplemented, date_keys
+    return clean, conflicts, duplicates, provenance, len(grouped), conflict_keys, unresolved, supplemented, date_keys, resolved_table_desc
 
 
 def write_sheet(wb, title, headers, records):
@@ -284,14 +301,14 @@ def main():
             raise ValueError(f"{p.name}: {e}") from e
         records.extend(v); bad.extend(b); stats.append(s)
         print(f"{p.name}: Iteration 1 {s['Iteration 1']}행 / 키오류 {len(b)}행")
-    clean, conflicts, duplicates, provenance, unique, conflict_count, unresolved, supplemented, date_keys = merge_records(records,args.case_sensitive)
+    clean, conflicts, duplicates, provenance, unique, conflict_count, unresolved, supplemented, date_keys, resolved_table_desc = merge_records(records,args.case_sensitive)
     metrics = [
         ("입력 파일 수",len(paths)), ("읽은 행",sum(s["읽은 행"] for s in stats)),
         ("Iteration 1 외(공란 포함)",sum(s["Iteration 1 외(공란 포함)"] for s in stats)),
         ("Iteration 1",len(records)+len(bad)), ("식별키 오류 행",len(bad)),
         ("유효 원본 행",len(records)), ("고유 후보 수",unique),
         ("중복 초과 행",len(records)-unique), ("취합 완료 후보",len(clean)),
-        ("공란 보완 후보",supplemented), ("비공란 내용 충돌 후보(채택 포함)",conflict_count), ("작성값 미확정 후보",unresolved), ("DB 날짜 차이 후보(검토 제외)",date_keys),
+        ("공란 보완 후보",supplemented), ("비공란 내용 충돌 후보(채택 포함)",conflict_count), ("작성값 미확정 후보",unresolved), ("작성 완료 행 Table 설명 채택 후보",resolved_table_desc), ("DB 날짜 차이 후보(검토 제외)",date_keys),
     ]
     # 고유 테이블 수는 DB 수집 성공 수가 아니라 메타데이터 취합 기준.
     def sys_key(value):
@@ -318,11 +335,11 @@ def main():
     # Second worksheet merges nonblank fields; unresolved keys are kept in conflict sheet.
     write_sheet(wb,"02_취합결과",FIELDS,clean)
     source_cols=["원본파일","원본시트","원본행"]
-    write_sheet(wb,"03_충돌검토",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],conflicts)
-    write_sheet(wb,"04_중복내역",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],duplicates)
+    write_sheet(wb,"03_충돌검토",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],conflicts)
+    write_sheet(wb,"04_중복내역",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],duplicates)
     write_sheet(wb,"05_입력오류",FIELDS+source_cols+["오류"],bad)
     write_sheet(wb,"06_파일별통계",["원본파일","원본시트","헤더행","읽은 행","Iteration 1 외(공란 포함)","Iteration 1","식별키 오류"],stats)
-    write_sheet(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],provenance)
+    write_sheet(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","자동해결컬럼","공란보완컬럼","날짜차이컬럼","채택값출처컬럼"],provenance)
     write_sheet(wb,"08_시스템별수집",["시스템","ITER1 입력 고유 테이블 수","취합 완료 고유 테이블 수","취합 결과 없는 테이블 수","취합 컬럼 수"],sys_rows)
     made=False
     try:
