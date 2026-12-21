@@ -243,38 +243,116 @@ def filter_workbook(wb,exclusions,selected,case_sensitive,erp_as_sap):
     return out,audit,sum(r[2] for r in counts),len(hits)
 
 
+def read_target_list(path,header,erp_as_sap):
+    # Official sheet 3 is an allowlist: only Iteration 1 and 수집대상=대상.
+    wb=load_workbook(path,data_only=True)
+    try:
+        if len(wb.worksheets)<3: raise ValueError("수집목록 3번 시트 없음")
+        ws=wb.worksheets[2]
+        mapping=None
+        for h in [header] if header else range(1,min(10,ws.max_row)+1):
+            if h>ws.max_row: continue
+            heads=[norm_header(c.value) for c in ws[h]]
+            groups=[{"시스템","시스템명","system","systemname"},TABLE_HEADERS,
+                    {"iteration","iter","iteration구분","iterationno"},
+                    {"수집대상","수집여부"}]
+            hits=[[i for i,v in enumerate(heads,1) if v in g] for g in groups]
+            if all(len(v)==1 for v in hits):
+                mapping=(h,*[v[0] for v in hits]);break
+        if mapping is None: raise ValueError(f"{ws.title}: 시스템/테이블명/Iteration/수집대상 헤더 누락 또는 중복")
+        h,sc,tc,ic,fc=mapping
+        merges=list(ws.merged_cells.ranges)
+        grouped=defaultdict(list);errors=[];stats=Counter()
+        for i,cells in enumerate(ws.iter_rows(min_row=h+1,max_row=ws.max_row,max_col=ws.max_column),h+1):
+            if all(blank(c.value) for c in cells):continue
+            system,table,iteration,status=(effective(ws,i,j,merges) for j in (sc,tc,ic,fc))
+            it=re.sub(r"[\s_-]+","",str(iteration or "")).casefold()
+            if it not in ("iteration1","iter1","1","1.0"):
+                stats["Iteration 1 외 행"]+=1;continue
+            stats["Iteration 1 행"]+=1
+            status=str(status or "").strip()
+            try: k=key(system,table,False,erp_as_sap)
+            except ValueError as e:
+                errors.append([system,table,i,status,str(e)]);continue
+            grouped[k].append((system,table,i,status))
+        targets={};decisions=[]
+        for k,rows in grouped.items():
+            statuses={v[3] for v in rows if v[3]}
+            if "대상" in statuses and statuses-{"대상"}:
+                decision="검토 필요"
+            elif "대상" in statuses:
+                decision="대상";targets[k]=rows
+            else:
+                decision="대상 아님"
+            stats[decision]+=1
+            decisions.append([rows[0][0],rows[0][1],", ".join(str(v[2]) for v in rows),
+                              ", ".join(sorted(statuses)),decision,len(rows)])
+        if not targets and not errors and not stats["검토 필요"]:
+            raise ValueError("3번 시트에서 Iteration 1 + 수집대상=대상 테이블이 0개입니다. 목록을 확인하세요.")
+        return targets,decisions,errors,stats,len(grouped),sum(len(v)-1 for v in grouped.values())
+    finally: wb.close()
+
 def build_exclusion_books(source_path, source_sheet, exclusion_path, header, erp_as_sap):
-    print("수집목록 읽는 중...",flush=True)
-    exclusions, decisions, errors, stats, unique, duplicate=read_list(exclusion_path,"3",header,False,erp_as_sap)
+    print("수집목록 3번 시트 읽는 중 (Iteration 1, 대상)...",flush=True)
+    targets, decisions, errors, stats, unique, duplicate=read_target_list(exclusion_path,header,erp_as_sap)
     print("취합 엑셀 읽는 중...",flush=True)
     source=load_workbook(source_path,data_only=True)
     try:
         selected=select_sheets(source,[source_sheet],False,1)
+        ws,h,sc,tc=selected[0]
+        merges=list(ws.merged_cells.ranges)
+        present={}
+        for i,cells in enumerate(ws.iter_rows(min_row=h+1,max_row=ws.max_row,max_col=ws.max_column),h+1):
+            if all(blank(c.value) for c in cells):continue
+            system,table=(effective(ws,i,j,merges) for j in (sc,tc))
+            try: k=key(system,table,False,erp_as_sap)
+            except ValueError: continue # filter_workbook records key errors
+            present.setdefault(k,(system,table))
+        # Build exclusions from the actual input complement, not from the old excluded-list tab.
+        exclusions={k:[(system,table,"","목록 대상 아님")] for k,(system,table) in present.items() if k not in targets}
         filtered, audit, removed, tables=filter_workbook(source,exclusions,selected,False,erp_as_sap)
     finally:
         source.close()
     summary=audit["01_제외요약"]
-    for label,value in [
-        ("관리 목록 고유 테이블",unique),
+    # Relabel synthetic exclusion totals so they cannot be mistaken for official excluded list counts.
+    labels={"제외 목록 고유 테이블":"입력 중 ITER1 대상 목록에 없는 고유 테이블",
+            "제외 목록 중복 행":"제거 비교키 중복 행",
+            "현재 입력에 없는 제외 테이블":"입력 기반 제거 키 미일치"}
+    for row in summary.iter_rows(min_row=2,max_col=1):
+        if row[0].value in labels: row[0].value=labels[row[0].value]
+    for label,val in [
+        ("적용 방식","3번 시트의 Iteration 1 + 수집대상=대상만 유지"),
+        ("관리 목록 Iteration 1 외 행",stats["Iteration 1 외 행"]),
+        ("관리 목록 Iteration 1 행",stats["Iteration 1 행"]),
+        ("관리 목록 Iteration 1 고유 테이블",unique),
         ("관리 목록 중복 초과 행",duplicate),
-        ("수집 대상 테이블",stats["대상"]),
-        ("수집 제외 테이블",stats["제외"]),
-        ("수집 여부 충돌/비정상(유지)",stats["검토 필요"]),
-        ("수집 여부 미기입(유지)",stats["미기입"]),
+        ("수집 대상 고유 테이블",len(targets)),
+        ("대상 목록과 취합 일치 테이블",len(set(present)&set(targets))),
+        ("대상 목록에 있지만 취합본에 없는 테이블",len(set(targets)-set(present))),
+        ("ITER1 대상 아님",stats["대상 아님"]),
+        ("수집대상 충돌",stats["검토 필요"]),
         ("관리 목록 식별키 오류",len(errors)),
-        ("판정","검토 필요" if errors or stats["검토 필요"] or stats["미기입"] else "정상"),
-    ]: append_safe(summary,[label,value])
+        ("판정","검토 필요" if errors or stats["검토 필요"] or not targets else "정상"),
+    ]: append_safe(summary,[label,val])
     summary.auto_filter.ref=summary.dimensions
-    write_records(audit,"06_관리목록판정",["시스템","테이블명","목록 행번호","수집 여부 원본값","판정","목록 행수"],decisions)
-    write_records(audit,"07_관리목록키오류",["시스템","테이블명","목록 행번호","수집 여부","오류"],errors)
+    exws=audit["03_제외목록결과"]
+    exws.cell(1,3).value="목록 행번호(대상 없음)"
+    exws.cell(1,6).value="제외 사유"
+    for row in exws.iter_rows(min_row=2,max_col=6):
+        row[5].value="ITER1 수집대상 목록에 없음"
+    format_sheet(exws)
+    write_records(audit,"06_관리목록판정",["시스템","테이블명","목록 행번호","수집대상 원본값","판정","목록 행수"],decisions)
+    write_records(audit,"07_관리목록키오류",["시스템","테이블명","목록 행번호","수집대상","오류"],errors)
+    write_records(audit,"08_대상목록대조",["시스템","테이블명","목록 행번호","취합 일치 여부"],
+                  [[rows[0][0],rows[0][1],", ".join(str(v[2]) for v in rows),"Y" if k in present else "N"] for k,rows in targets.items()])
     audit._sheets.sort(key=lambda w:(not w.title[:2].isdigit(),w.title))
-    print(f"제외 테이블 {tables}개, 제외 행 {removed}개 / 관리 목록 대상 {stats['대상']}, 제외 {stats['제외']}, 검토 {stats['검토 필요']}, 미기입 {stats['미기입']}, 키오류 {len(errors)}")
+    print(f"대상 목록 {len(targets)}개 / 취합 일치 {len(set(present)&set(targets))}개 / 제거 테이블 {tables}개, 제거 행 {removed}개 / 대상 미일치 {len(set(targets)-set(present))}개 / 검토 {stats['검토 필요']}개",flush=True)
     return filtered,audit
 
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("source",type=Path,help="Reviewed merged workbook or raw folder with --raw")
-    ap.add_argument("exclusion",type=Path)
+    ap.add_argument("exclusion",type=Path,help="수집대상 목록: 3번 시트의 Iteration 1 + 대상만 유지")
     ap.add_argument("--raw",action="store_true")
     ap.add_argument("--output-dir",type=Path,default=Path("ITER1_prepared"))
     ap.add_argument("--reviewed",action="store_true",help="Confirm that all unresolved rows were reviewed and added to merge result if needed")
@@ -340,7 +418,7 @@ def main():
             dest.freeze_panes="A2";dest.auto_filter.ref=dest.dimensions
         if blocked:
             ws.title="검토중단"
-            ws.append(["제외 목록 또는 입력 키오류 검토 필요. Flow 1 실행 금지."])
+            ws.append(["수집대상 목록 또는 입력 키오류 검토 필요. Flow 1 실행 금지."])
         else:
             ws.title="조회대상";ws.append(HEADERS)
             rows=iter(wb[source_sheet].values);h=list(next(rows));ix=[h.index(k) for k in ("Schema","Table","Column","Column 설명")]
