@@ -75,6 +75,7 @@ def effective(ws,r,c,merges):
 SYSTEM_GROUPS={
     "CAMS": ("CAMS",),
     "CRMS": ("CRMS",),
+    "SFDC": ("SFDC","CRM"),
     "SAP": ("SAP","ERP","ERP(SAP)","SAP (ERP)"),
     "ESH": ("ESH","ESH (SHE Portal)","SHE Portal","SHE Portal (안전포탈)"),
     "LAS": ("LAS","LAS (법무)","LAS (법무시스템)"),
