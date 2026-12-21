@@ -14,6 +14,8 @@ from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
 
 LIMIT = 1048575
+LONG_VALUE_LENGTH = 10_000
+LONG_REASON = f"VALUE_LENGTH_GTE_{LONG_VALUE_LENGTH}"
 VALUE_HEADERS = ["No", "데이터값", "빈도", "SQL NULL"]
 NULL_HEADERS = ["DB 문자열 NULL 개수", "DB 유효 데이터 개수", "DB 통합 NULL 비율", "판별 대상 여부", "자동 제외 사유"]
 AUTO_REASON = "샘플 기준 SQL NULL 또는 문자열 NULL 100%"
@@ -76,6 +78,9 @@ def null_profile(p, groups):
                    "DB 통합 NULL 비율": (sql_null + string_null)/count if count else ""})
     if count > 0 and valid == 0:
         result.update({"판별 대상 여부": "N", "자동 제외 사유": AUTO_REASON})
+    elif any(v["SQL NULL"] == "N" and len(v["데이터값"]) >= LONG_VALUE_LENGTH
+             and v["데이터값"].strip().casefold() != "null" for v in groups):
+        result.update({"판별 대상 여부": "N", "자동 제외 사유": LONG_REASON})
     return result
 
 def append_safe(ws, values):
@@ -134,7 +139,7 @@ def convert(folder, output):
     basic = ["No","시스템","테이블","컬럼","Column 설명","데이터값","고유값 개수"]
     missing_headers = basic[:5] + ["제외 사유", "DB 조회 오류"]
     append_safe(mws, missing_headers)
-    missing = llm_candidates = 0
+    missing = llm_candidates = length_excluded = 0
     for sheet, widths in ((nws,[10,22,32,32,42,50,16]),(pws,[10,22,32,32,42,50,16]),(mws,[10,22,32,32,42,30,44])):
         for letter, width in zip("ABCDEFG", widths):
             sheet.column_dimensions[letter].width = width
@@ -151,6 +156,7 @@ def convert(folder, output):
         if signed_count > 1 and p["자동 제외 사유"] == "LAS SignedContract 문서 데이터":
             p.update({"판별 대상 여부":"Y","자동 제외 사유":""})
             print("SignedContract HYT00 여러 건: 자동 N 보류, 확인 필요 No",p["No"])
+        length_excluded += p["자동 제외 사유"] == LONG_REASON
         exceptions += bool(iter1_exception(p) and p["판별 대상 여부"] == "N")
         auto_excluded += p["판별 대상 여부"] == "N"
         if p["DB 조회 상태"] == "SUCCESS":
@@ -205,7 +211,7 @@ def convert(folder, output):
     finally:
         if temp.exists():
             temp.unlink()
-    print(f"Saved: {output} / cleaned={expected-missing} missing_columns={missing} success={success} failed={expected-success} auto_excluded={auto_excluded} exceptions={exceptions} unresolved={unresolved} llm_candidates={llm_candidates} values={vcount} / {time.monotonic()-started:.1f}s",flush=True)
+    print(f"Saved: {output} / cleaned={expected-missing} missing_columns={missing} success={success} failed={expected-success} auto_excluded={auto_excluded} length_excluded={length_excluded} exceptions={exceptions} unresolved={unresolved} llm_candidates={llm_candidates} values={vcount} / {time.monotonic()-started:.1f}s",flush=True)
 
 def main():
     parser=argparse.ArgumentParser()
