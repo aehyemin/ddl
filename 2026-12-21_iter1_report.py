@@ -312,7 +312,7 @@ def evaluate(source, source_cols, sheets, trials, invalids, groups, extras):
         ("실행 횟수", n),
         ("NULL 100% 자동 제외 대상 수", sum(r.get("판별 대상 여부")=="N" and not long_excluded(r) and not exception_excluded(r) for r in details)),
         ("파일·문서 자동 N", sum(exception_excluded(r) and not iter1_exception(r).startswith("SRM") for r in details)),
-        ("SRM 원천 컬럼 미존재 제외", sum(exception_excluded(r) and iter1_exception(r).startswith("SRM") for r in details)),
+        ("미존재컬럼 시트 제외 건수", sum(exception_excluded(r) and iter1_exception(r).startswith("SRM") for r in details)),
         ("VALUE_TOO_LONG 자동 제외 대상 수", sum(long_excluded(r) for r in details)),
         ("LLM 판별 대상 수", sum(r.get("판별 대상 여부")!="N" for r in details)),
         ("LLM 대상 완전 일치율", (sum(r["완전일치"] for r in details if r.get("판별 대상 여부")!="N") /
@@ -528,7 +528,7 @@ def main():
         report_tmp = Path(report_dir) / "report.xlsx"
         codes_tmp = Path(codes_dir) / "codes.xlsx"
         if missing_count is not None:
-            summary.loc[summary["지표"] == "SRM 원천 컬럼 미존재 제외", "값"] = missing_count
+            summary.loc[summary["지표"] == "미존재컬럼 시트 제외 건수", "값"] = missing_count
         write_report(report_tmp, summary, pd.DataFrame(stats), details, review, manual, matrix, pairs)
         write_code_outputs(report_tmp, codes_tmp, rows, issues, candidate_count, codes_output.name)
         created = []

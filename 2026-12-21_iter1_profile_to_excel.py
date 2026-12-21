@@ -27,8 +27,8 @@ def iter1_exception(row):
     table = str(row.get("테이블", "")).strip().rsplit(".", 1)[-1].upper()
     column = str(row.get("컬럼", "")).strip().upper()
     err = compact(row.get("DB 조회 오류"))
-    if system == "SRM" and table == "ESIFCST" and err == "COLUMN_NOT_FOUND_OR_NOT_VISIBLE":
-        return "SRM 원천 컬럼 미존재"
+    if err.startswith("COLUMN_NOT_FOUND"):
+        return "원천 컬럼 미존재 또는 조회 권한 확인 필요"
     if err not in ("OPERATIONALERRORSQLSTATE=HYT00", "OPERATIONALERRORSQLSTATEHYT00", "HYT00"):
         return ""
     if system in ("LAS", "LAS(법무)", "LAS(법무시스템)"):
@@ -162,7 +162,7 @@ def convert(folder, output):
             append_safe(pws,pheaders)
         if set(p) != set(pheaders):
             raise ValueError("Profile header mismatch")
-        if p["자동 제외 사유"] == "SRM 원천 컬럼 미존재":
+        if p["자동 제외 사유"] == "원천 컬럼 미존재 또는 조회 권한 확인 필요":
             append_safe(mws, [p[h] for h in basic[:5]] + [p["자동 제외 사유"], p["DB 조회 오류"]])
             missing += 1
         else:
