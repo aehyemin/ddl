@@ -2,7 +2,7 @@
 # Langflow 단독 컴포넌트. Profile Directory에 recovered 폴더 지정.
 # 기존 SUCCESS 및 원본 파일 보존. 동일 DB 및 기존 표본 크기 검증.
 # VIEW 포함 (읽기 승인된 범위만). 시스템=스키마, 테이블=테이블, 컬럼=컬럼으로 정확히 매핑.
-# ERP 시스템은 SAP 스키마로 매핑. 원본 시스템명 ERP 유지.
+# ITER1 시스템 별칭을 DB 조회에만 적용. 원본 시스템명 유지.
 # 다른 스키마로 fallback하지 않음. 기존 성공 결과의 스키마는 재검증하지 않음.
 # retry 작업 폴더 고정, OS 파일 잠금으로 동시 실행 방지.
 # retry.lock 삭제 금지. 타임아웃 후 worker 종료 시 동일 버튼으로 재개.
@@ -25,6 +25,23 @@ def encoded(obj):
 
 def digest(obj):
     return hashlib.sha256(encoded(obj).encode("utf-8")).hexdigest()
+
+def iter1_db_schema(value):
+    # Resolve only for DB lookups. Keep the original Excel system in the result.
+    raw = str(value or "").strip()
+    name = "".join(raw.split()).upper()
+    aliases = {
+        "ERP": "SAP", "ERP(SAP)": "SAP", "SAP(ERP)": "SAP",
+        "ESH(SHEPORTAL)": "ESH", "SHEPORTAL": "ESH", "SHEPORTAL(안전포탈)": "ESH",
+        "LAS(법무)": "LAS", "LAS(법무시스템)": "LAS",
+        "LIMS_1.0": "LIMS", "LIMS1.0": "LIMS",
+        "LIMS_2.0": "LIMS2", "LIMS2.0": "LIMS2",
+        "SCP(SBLCLIENTPORTAL)": "SCP", "CRM": "SFDC",
+    }
+    if name in ("BCMS","BSCM","CAMS","CRMS","EAM","EQUIS","LIMS","LIMS2","SAP","SCP","SRM","SFDC","LAS","ESH"):
+        return name
+    return aliases.get(name, raw)
+
 
 def ident(s):
     return "[" + str(s).replace("]", "]]") + "]"
@@ -159,7 +176,7 @@ class DBRetryProfiler(Component):
                 if obj["profile"]["DB 조회 상태"] not in ("SUCCESS","FAILED"):
                     raise ValueError("Retry status mismatch")
                 done.append(obj)
-        log(f"START retry={len(failed)} resume={len(done)} sample={n} schema=system ERP->SAP")
+        log(f"START retry={len(failed)} resume={len(done)} sample={n} schema=iter1 DB aliases")
         secret=self.connection_string
         if hasattr(secret,"get_secret_value"):
             secret=secret.get_secret_value()
@@ -201,15 +218,15 @@ class DBRetryProfiler(Component):
                             p={**row,"DB 조회 상태":"FAILED","DB 데이터 타입":"","DB 데이터 길이":"","DB 표본 행수":"","DB 고유값 개수":"","DB NULL 개수":"","DB NULL 비율":"","DB 고유값 비율":"","DB 상위값 JSON":"","DB 생략 고유값 개수":"","DB 조회 오류":"","DB 조회 시간(ms)":""}
                             object_type=""
                             try:
-                                parts=str(row["테이블"]).strip().split(".")
+                                parts=str(row["테이블"]).strip().rsplit(".",1)
                                 col=str(row["컬럼"]).strip()
                                 if len(parts) not in (1,2) or not all(x.strip() for x in parts) or not col:
                                     raise RetryReason("INVALID_IDENTIFIER")
                                 system_name=str(row["시스템"]).strip()
-                                schema_name={"ERP":"SAP"}.get(system_name.upper(),system_name)
+                                schema_name=iter1_db_schema(system_name)
                                 if not schema_name:
                                     raise RetryReason("INVALID_IDENTIFIER")
-                                if len(parts)==2 and parts[0].strip().casefold()!=schema_name.casefold():
+                                if len(parts)==2 and iter1_db_schema(parts[0]).casefold()!=schema_name.casefold():
                                     raise RetryReason("SOURCE_SCHEMA_CONFLICT")
                                 tbl=parts[-1].strip()
                                 sql=("SELECT s.name,o.name,o.type FROM sys.objects o JOIN sys.schemas s ON s.schema_id=o.schema_id "
