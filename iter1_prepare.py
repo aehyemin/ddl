@@ -71,25 +71,51 @@ def effective(ws,r,c,merges):
             return ws.cell(area.min_row,area.min_col).value
     return None
 
+# Comparison aliases only: never modify displayed/source Schema values.
+SYSTEM_GROUPS={
+    "SAP": ("SAP","ERP","ERP(SAP)","SAP (ERP)"),
+    "ESH": ("ESH","ESH (SHE Portal)","SHE Portal","SHE Portal (안전포탈)"),
+    "LAS": ("LAS","LAS (법무)","LAS (법무시스템)"),
+    "LIMS_1.0": ("LIMS_1.0","LIMS1.0","LIMS 1.0","LIMS"),
+    "LIMS_2.0": ("LIMS_2.0","LIMS2.0","LIMS 2.0"),
+    "MES": ("MES","MES(MES1.0 포함)"),
+    "MX": ("MX","MX (eMBR 시스템)"),
+    "SCP": ("SCP","SCP (SBL Client Portal)"),
+}
+SYSTEM_ALIASES={norm_header(a):canonical for canonical,aliases in SYSTEM_GROUPS.items() for a in aliases}
+
+def system_display_key(value):
+    s=str(value).strip()
+    return SYSTEM_ALIASES.get(norm_header(s),s)
+
+def configure_system_maps(pairs):
+    for item in pairs or []:
+        if "=" not in item: raise ValueError("--system-map 형식: 목록시스템=취합시스템")
+        alias,canonical=(x.strip() for x in item.split("=",1))
+        if not alias or not canonical: raise ValueError("--system-map 시스템명 공란")
+        canonical=system_display_key(canonical)
+        k=norm_header(alias)
+        old=SYSTEM_ALIASES.get(k)
+        if old is not None and old.casefold()!=canonical.casefold():
+            raise ValueError("기존 시스템 매핑과 충돌: "+alias)
+        SYSTEM_ALIASES[k]=canonical
+
 def key(system,table,case_sensitive,erp_as_sap):
     if blank(system) or blank(table):
         raise ValueError("시스템/테이블 공란")
-    system=str(system).strip()
     table=str(table).strip()
     def s_norm(v):
-        if erp_as_sap and v.casefold()=="erp":
-            v="SAP"
+        v=system_display_key(v)
         return v if case_sensitive else v.casefold()
     sy=s_norm(system)
-    # Only strip an explicit schema qualifier if it agrees with the system.
-    parts=table.split(".")
-    if len(parts)==2:
-        if s_norm(parts[0].strip())!=sy or not parts[1].strip():
+    # Strip schema qualifier only if it agrees with the comparison system.
+    # rsplit accommodates schema names such as LIMS_1.0.
+    if "." in table:
+        qualifier,table=(v.strip() for v in table.rsplit(".",1))
+        if not qualifier or not table or s_norm(qualifier)!=sy:
             raise ValueError("시스템과 테이블 스키마 불일치")
-        table=parts[1].strip()
-    elif len(parts)!=1:
-        raise ValueError("테이블명 형식 확인 필요")
     return sy,table if case_sensitive else table.casefold()
+
 
 def read_list(path,spec,header,case_sensitive,erp_as_sap):
     # 관리 목록은 Schema가 아니라 시스템 헤더를 기준으로 하며, 수집 여부를 읽는다.
@@ -302,12 +328,14 @@ def build_exclusion_books(source_path, source_sheet, exclusion_path, header, erp
         ws,h,sc,tc=selected[0]
         merges=list(ws.merged_cells.ranges)
         present={}
+        source_names=defaultdict(set)
         for i,cells in enumerate(ws.iter_rows(min_row=h+1,max_row=ws.max_row,max_col=ws.max_column),h+1):
             if all(blank(c.value) for c in cells):continue
             system,table=(effective(ws,i,j,merges) for j in (sc,tc))
             try: k=key(system,table,False,erp_as_sap)
             except ValueError: continue # filter_workbook records key errors
             present.setdefault(k,(system,table))
+            source_names[k[0]].add(str(system).strip())
         # Build exclusions from the actual input complement, not from the old excluded-list tab.
         exclusions={k:[(system,table,"","목록 대상 아님")] for k,(system,table) in present.items() if k not in targets}
         filtered, audit, removed, tables=filter_workbook(source,exclusions,selected,False,erp_as_sap)
@@ -345,6 +373,15 @@ def build_exclusion_books(source_path, source_sheet, exclusion_path, header, erp
     write_records(audit,"07_관리목록키오류",["시스템","테이블명","목록 행번호","수집대상","오류"],errors)
     write_records(audit,"08_대상목록대조",["시스템","테이블명","목록 행번호","취합 일치 여부"],
                   [[rows[0][0],rows[0][1],", ".join(str(v[2]) for v in rows),"Y" if k in present else "N"] for k,rows in targets.items()])
+    target_names=defaultdict(set)
+    for k,rows in targets.items():
+        target_names[k[0]].update(str(r[0]).strip() for r in rows)
+    keys=sorted(set(source_names)|set(target_names))
+    write_records(audit,"09_시스템매핑",["비교키","취합본 시스템 원문","수집목록 시스템 원문","취합 고유테이블","목록 대상 테이블","일치 테이블","시스템 매핑 상태"],
+        [[k,", ".join(sorted(source_names[k])),", ".join(sorted(target_names[k])),
+          sum(sy==k for sy,t in present),sum(sy==k for sy,t in targets),
+          sum(sy==k for sy,t in set(present)&set(targets)),
+          "양쪽 존재" if source_names[k] and target_names[k] else "수집목록에 없음" if source_names[k] else "취합본에 시스템 없음"] for k in keys])
     audit._sheets.sort(key=lambda w:(not w.title[:2].isdigit(),w.title))
     print(f"대상 목록 {len(targets)}개 / 취합 일치 {len(set(present)&set(targets))}개 / 제거 테이블 {tables}개, 제거 행 {removed}개 / 대상 미일치 {len(set(targets)-set(present))}개 / 검토 {stats['검토 필요']}개",flush=True)
     return filtered,audit
@@ -356,9 +393,11 @@ def main():
     ap.add_argument("--raw",action="store_true")
     ap.add_argument("--output-dir",type=Path,default=Path("ITER1_prepared"))
     ap.add_argument("--reviewed",action="store_true",help="Confirm that all unresolved rows were reviewed and added to merge result if needed")
-    ap.add_argument("--erp-as-sap",action="store_true")
+    ap.add_argument("--erp-as-sap",action="store_true",help="이전 명령 호환; ERP/SAP 기본 매핑")
+    ap.add_argument("--system-map",action="append",help="확인된 추가 매핑. 예: 목록시스템=취합시스템")
     ap.add_argument("--exclude-header-row",type=int)
     a=ap.parse_args()
+    configure_system_maps(a.system_map)
     started=time.monotonic()
     out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     src=a.source.resolve()
