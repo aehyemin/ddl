@@ -22,6 +22,7 @@ ALI = {
     "Table": ("Table", "Table Name", "테이블"),
     "Column": ("Column", "Column Name", "컬럼"),
     "Column 순서": ("Column 순서", "Column Order", "Ordinal Position"),
+    "Max Length": ("Max Length", "Length"),
     "Nullable(Y/N)": ("Nullable(Y/N)", "Nullable"),
     "Computed(Y/N)": ("Computed(Y/N)", "Computed"),
     "Modifiy Date": ("Modifiy Date", "Modify Date", "Modified Date"),
