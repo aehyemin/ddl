@@ -157,10 +157,8 @@ def comparable(r, f):
             return dt.isoformat()
     return equal_value(v)
 
-def signatures(r):
-    return tuple(comparable(r,f) for f in FIELDS if f not in (*KEYS,"Iteration","Modifiy Date"))
-
 def merge_records(records, case_sensitive=False):
+    """빈 셀은 미작성으로 취급. 비공란 실제 값의 충돌만 날짜로 해결."""
     grouped = defaultdict(list)
     for r in records:
         key = tuple(str(r[f]).strip() for f in KEYS)
@@ -168,43 +166,65 @@ def merge_records(records, case_sensitive=False):
             key = tuple(v.casefold() for v in key)
         grouped[key].append(r)
     clean, conflicts, duplicates, provenance = [], [], [], []
-    conflict_keys = unresolved = 0
+    conflict_keys = unresolved = supplemented = 0
     for rows in grouped.values():
-        fields = [f for f in FIELDS if f not in (*KEYS,"Iteration")]
-        difference = [f for f in fields if len({comparable(r,f) for r in rows})>1]
-        dated = [(parse_modified(r["Modifiy Date"]),i) for i,r in enumerate(rows)]
-        dates = [d for d,i in dated if d is not None]
-        selected = None
-        if len(rows)==1:
-            selected, reason = 0, "단일 행"
-        elif not difference:
-            selected, reason = 0, "동일 내용 중복"
-        elif dates:
-            latest = max(dates)
-            top = [i for d,i in dated if d==latest]
-            sig = signatures(rows[top[0]])
-            # With equal latest dates or unreadable dates, different metadata cannot safely be ranked.
-            unknown = [i for d,i in dated if d is None]
-            if any(signatures(rows[i])!=sig for i in top[1:]+unknown):
-                reason = "최신일 동률 또는 수정일 미확인으로 내용 충돌"
+        combined = {f: rows[0][f] for f in KEYS}
+        combined["Iteration"] = "Iteration 1"
+        dates = [parse_modified(r["Modifiy Date"]) for r in rows]
+        used = defaultdict(list)
+        used[0].extend(KEYS)
+        difference, missing_conflicts, fill_fields = [], [], []
+        for f in FIELDS:
+            if f in (*KEYS, "Iteration"):
+                continue
+            present = [i for i,r in enumerate(rows) if not blank(r[f])]
+            if not present:
+                combined[f] = None
+                continue
+            if len(present) < len(rows):
+                fill_fields.append(f)
+            by_value = defaultdict(list)
+            for i in present:
+                by_value[comparable(rows[i],f)].append(i)
+            if len(by_value) == 1:
+                available = [i for i in present if dates[i] is not None]
+                chosen = max(available,key=lambda i: dates[i]) if available else present[0]
             else:
-                selected,reason=top[0],"가장 최근 Modifiy Date"
-        elif len({signatures(r) for r in rows})==1:
-            # Identical metadata with no comparable date: stable representative, date issue noted.
-            selected,reason=0,"메타데이터 동일, 수정일 비교 불가"
-        else:
-            reason="수정일 공란/형식 오류로 최신 행 결정 불가"
+                difference.append(f)
+                dated = [i for i in present if dates[i] is not None]
+                chosen = None
+                if dated:
+                    newest = max(dates[i] for i in dated)
+                    top = [i for i in dated if dates[i] == newest]
+                    want = comparable(rows[top[0]],f)
+                    unknown = [i for i in present if dates[i] is None]
+                    if all(comparable(rows[i],f)==want for i in top[1:]+unknown):
+                        chosen = top[0]
+                if chosen is None:
+                    missing_conflicts.append(f)
+                    combined[f] = None
+                    continue
+            combined[f] = rows[chosen][f]
+            used[chosen].append(f)
         if difference:
             conflict_keys += 1
-        if selected is None:
+        if fill_fields:
+            supplemented += 1
+        if missing_conflicts:
             unresolved += 1
+            reason = "비공란 값 충돌: 최신 수정일 동률 또는 미확인"
         else:
-            combined={f:rows[selected][f] for f in FIELDS}
-            combined["Iteration"]="Iteration 1"
             clean.append(combined)
+            reason = ("비공란 충돌 최신 수정일 채택" if difference else
+                      "공란 보완" if fill_fields else
+                      "동일 내용 중복" if len(rows)>1 else "단일 행")
         for i,r in enumerate(rows):
-            status = "미확정" if selected is None else "채택" if i==selected else "미채택"
-            tracking = {"처리상태":status,"처리사유":reason,"충돌컬럼":", ".join(difference)}
+            status = "미확정" if missing_conflicts else "채택/보완" if used[i] else "미채택"
+            tracking = {"처리상태":status,"처리사유":reason,
+                        "충돌컬럼":", ".join(difference),
+                        "미확정컬럼":", ".join(missing_conflicts),
+                        "공란보완컬럼":", ".join(fill_fields),
+                        "채택값출처컬럼":", ".join(used[i]) if not missing_conflicts else ""}
             provenance.append({**{f:r[f] for f in KEYS},
                                **{f:r[f] for f in ("원본파일","원본시트","원본행")},
                                **tracking})
@@ -212,7 +232,7 @@ def merge_records(records, case_sensitive=False):
                 duplicates.append({**r,**tracking})
             if difference:
                 conflicts.append({**r,**tracking})
-    return clean, conflicts, duplicates, provenance, len(grouped), conflict_keys, unresolved
+    return clean, conflicts, duplicates, provenance, len(grouped), conflict_keys, unresolved, supplemented
 
 
 def write_sheet(wb, title, headers, records):
@@ -267,14 +287,14 @@ def main():
             raise ValueError(f"{p.name}: {e}") from e
         records.extend(v); bad.extend(b); stats.append(s)
         print(f"{p.name}: Iteration 1 {s['Iteration 1']}행 / 키오류 {len(b)}행")
-    clean, conflicts, duplicates, provenance, unique, conflict_count, unresolved = merge_records(records,args.case_sensitive)
+    clean, conflicts, duplicates, provenance, unique, conflict_count, unresolved, supplemented = merge_records(records,args.case_sensitive)
     metrics = [
         ("입력 파일 수",len(paths)), ("읽은 행",sum(s["읽은 행"] for s in stats)),
         ("Iteration 1 외(공란 포함)",sum(s["Iteration 1 외(공란 포함)"] for s in stats)),
         ("Iteration 1",len(records)+len(bad)), ("식별키 오류 행",len(bad)),
         ("유효 원본 행",len(records)), ("고유 후보 수",unique),
         ("중복 초과 행",len(records)-unique), ("취합 완료 후보",len(clean)),
-        ("내용 충돌 후보(채택 포함)",conflict_count), ("최신 행 미확정 후보",unresolved),
+        ("공란 보완 후보",supplemented), ("비공란 내용 충돌 후보(채택 포함)",conflict_count), ("최신 행 미확정 후보",unresolved),
     ]
     # 고유 테이블 수는 DB 수집 성공 수가 아니라 메타데이터 취합 기준.
     def sys_key(value):
@@ -298,14 +318,14 @@ def main():
                     ("취합 완료 고유 테이블 수",sum(i["취합 완료 고유 테이블 수"] for i in sys_rows))])
     wb=Workbook(); wb.remove(wb.active)
     summary=write_sheet(wb,"01_취합요약",["항목","값"],[{"항목":k,"값":v} for k,v in metrics])
-    # Second worksheet uses one selected latest row per key; unresolved rows are kept in conflict sheet.
+    # Second worksheet merges nonblank fields; unresolved keys are kept in conflict sheet.
     write_sheet(wb,"02_취합결과",FIELDS,clean)
     source_cols=["원본파일","원본시트","원본행"]
-    write_sheet(wb,"03_충돌검토",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼"],conflicts)
-    write_sheet(wb,"04_중복내역",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼"],duplicates)
+    write_sheet(wb,"03_충돌검토",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","공란보완컬럼","채택값출처컬럼"],conflicts)
+    write_sheet(wb,"04_중복내역",FIELDS+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","공란보완컬럼","채택값출처컬럼"],duplicates)
     write_sheet(wb,"05_입력오류",FIELDS+source_cols+["오류"],bad)
     write_sheet(wb,"06_파일별통계",["원본파일","원본시트","헤더행","읽은 행","Iteration 1 외(공란 포함)","Iteration 1","식별키 오류"],stats)
-    write_sheet(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼"],provenance)
+    write_sheet(wb,"07_출처",list(KEYS)+source_cols+["처리상태","처리사유","충돌컬럼","미확정컬럼","공란보완컬럼","채택값출처컬럼"],provenance)
     write_sheet(wb,"08_시스템별수집",["시스템","ITER1 입력 고유 테이블 수","취합 완료 고유 테이블 수","취합 결과 없는 테이블 수","취합 컬럼 수"],sys_rows)
     made=False
     try:
@@ -327,7 +347,7 @@ def main():
         raise
     finally:
         wb.close()
-    print(f"완료: {args.output} / 고유후보 {unique} / 취합 {len(clean)} / 충돌 {conflict_count} / 미확정 {unresolved} / 키오류 {len(bad)}")
+    print(f"완료: {args.output} / 고유후보 {unique} / 취합 {len(clean)} / 공란보완 {supplemented} / 충돌 {conflict_count} / 미확정 {unresolved} / 키오류 {len(bad)}")
 
 if __name__ == "__main__":
     main()
