@@ -14,7 +14,7 @@
 # No는 원본에 있는 경우 그대로 보존한다. 비교는 위 3개 식별 컬럼으로 수행.
 # 헤더: 기본 자동 감지(상위 30행), 필요하면 행 번호를 직접 지정한다.
 # 실행: python 2026-12-10_llm_consistency.py candidates.xlsx trials.xlsx
-# 옵션: --source-sheet 2 --source-header-row 3 --trial-header-row 1
+# 기본 Profile 자동 선택. 옵션: --source-sheet 3 --source-header-row 3 --trial-header-row 1
 #       --sheets Trial_1 Trial_2 Trial_3 Trial_4 Trial_5 --output report.xlsx
 # 필요 패키지: pandas, openpyxl. 인터넷/LLM 호출 불필요.
 # 출력: LLM_Consistency_Report.xlsx (평가요약, 전체판별결과, 검토필요대상, 수동검토)
@@ -455,7 +455,7 @@ def main():
     parser = argparse.ArgumentParser(description="LLM 반복 판별 일관성 평가")
     parser.add_argument("source", type=Path, help="원본 후보 xlsx")
     parser.add_argument("trials", type=Path, help="실행별 결과 xlsx")
-    parser.add_argument("--source-sheet", type=int, default=2, help="원본 시트 번호(1부터 시작)")
+    parser.add_argument("--source-sheet", type=int, default=None, help="원본 시트 번호(기본 Profile 이름으로 선택)")
     parser.add_argument("--source-header-row", type=int, help="원본 헤더 행 번호")
     parser.add_argument("--trial-header-row", type=int, help="Trial 헤더 행 번호(모든 Trial 공통)")
     parser.add_argument("--sheets", nargs="+", help="평가할 Trial 시트명. 기본 Trial_1~Trial_3만")
@@ -482,6 +482,10 @@ def main():
         if p.exists():
             parser.error(f"출력 파일이 이미 있습니다: {p}. --output / --codes-output 으로 새 파일명을 지정하세요.")
     with pd.ExcelFile(args.source, engine="openpyxl") as book:
+        if args.source_sheet is None:
+            if "Profile" not in book.sheet_names:
+                parser.error("Profile 시트가 없습니다. 03 엑셀을 확인하세요.")
+            args.source_sheet = book.sheet_names.index("Profile") + 1
         if args.source_sheet > len(book.sheet_names):
             parser.error("원본 시트 번호가 범위를 벗어났습니다.")
         source, cols, used_header = read_source(book, book.sheet_names[args.source_sheet - 1],
