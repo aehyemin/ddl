@@ -97,3 +97,28 @@ python 2026-12-22_iter1_report.py "ITER1_run/03_ITER1_DB_Profiled.xlsx" "ITER1_r
   - 1번 공통코드_정의후보_요약은 원본 No별 한 행이며 Column 설명과 고유값 개수가 포함된다. 코드는 /로 구분한다. 값에 /가 있으면 큰따옴표로 묶는다. 셀 한도를 넘으면 생략 개수를 표시한다.
   - 2번 공통코드_정의후보_상세는 기존 10열로 코드별 한 행이며 앞자리 0을 포함한 전체 값을 보존한다. 코드그룹, 코드그룹명, 코드명은 후속 검토에서 채운다.
 - 이미 같은 이름의 결과가 있으면 새 출력 폴더를 사용한다. 체크포인트와 엑셀, 접속 정보는 내부 실행 환경에만 보관한다.
+
+## Iter0 LIMS만 다시 판별할 때
+
+기존 Iter0 엑셀은 보관한다. LIMS2 행은 새로운 결과와 비교한 후 작업용 복사본에서만 교체한다. 이 절차는 원천시스템 LIMS만 대상으로 하며 실제 조회 스키마도 LIMS다. LIMS2에만 존재하는 컬럼은 자동으로 가져오지 않는다.
+
+1. 매핑정의서 3번 시트를 읽어 조회 대상을 생성한다. 원천스키마는 사용하지 않는다. No는 1부터 시작한다. 기존 후보와 번호가 겹치지 않도록 필요하면 명령 끝에 `--start-no 10001`처럼 시작 번호를 지정한다.
+
+```powershell
+python 2026-12-22_iter0_lims_prepare.py "LIMS_매핑정의서.xlsx"
+```
+
+2. ITER0_LIMS_RE의 02_ITER0_LIMS_조회대상.xlsx를 확인한다. 시스템, 테이블, 컬럼은 앞뒤 공백과 대소문자를 무시하고, 칼럼명은 분할하지 않는다. 같은 키에 유일한 비공란 속성명이 있으면 Column 설명에 입력한다. 이름 충돌이나 공란은 각각 매핑충돌, 미매핑 시트에서 확인한다. 이름이 없어도 식별키가 온전하면 조회 대상에 남는다. 필요한 설명은 Flow 1 전에 확정한다.
+3. 기존 Iter1 Flow 1에서 Sheet Number 1, Skip Classified OFF, Max Rows 0으로 전체 조회한다. 신규 전용 폴더를 사용하고 재조회 시 최종 병합된 결과 폴더를 사용한다. 아래 FLOW1_RESULT는 그 폴더 경로로 교체한다.
+
+```powershell
+python 2026-12-21_iter1_profile_to_excel.py "FLOW1_RESULT" --output "ITER0_LIMS_RE/03_ITER1_DB_Profiled.xlsx"
+```
+
+4. 03의 미존재 및 조회 실패 시트를 확인한다. 기존 Flow 2에 이 03을 입력하고 체크포인트는 새 경로, Exporter 출력은 ITER0_LIMS_RE로 지정한다. Trial 3회 후 아래를 실행한다.
+
+```powershell
+python 2026-12-22_iter1_report.py "ITER0_LIMS_RE/03_ITER1_DB_Profiled.xlsx" "ITER0_LIMS_RE/04_ITER1_판별결과.xlsx" --checkpoint-dir "FLOW1_RESULT" --iter0-lims --output "ITER0_LIMS_RE/05_ITER0_LIMS_판별보고서.xlsx" --codes-output "ITER0_LIMS_RE/06_ITER0_LIMS_공통코드후보.xlsx"
+```
+
+5. 06의 요약과 상세에 Column 설명이 코드그룹명으로 들어간다. 미확정 명칭은 공란이다. 2번 상세 시트에서 헤더를 제외한 A~J열을 기존 Iter0 작업본에 붙여 넣는다. No, 시스템, 테이블, 컬럼, 코드그룹, 코드그룹명, 코드, 코드명, 원천 데이터 타입, 원천 데이터 길이 순서다. 코드의 앞자리 0이 유지되는지 확인한다. 일반 Iter1 실행에서는 --iter0-lims를 생략한다.

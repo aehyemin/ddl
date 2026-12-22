@@ -439,6 +439,7 @@ def main():
     parser.add_argument("--manual-report", type=Path, help="수동검토 완료된 이전 Consistency 파일")
     parser.add_argument("--checkpoint-dir", type=Path, required=True, help="Flow 1 profiles.jsonl 실행폴더")
     parser.add_argument("--trials-ready", action="store_true", help="이전 명령과 호환되는 옵션(현재는 입력 자체가 Trial 시트)")
+    parser.add_argument("--iter0-lims", action="store_true", help="LIMS 전용 재판별. Column 설명을 코드그룹명으로 적용")
     args = parser.parse_args()
     for v in (args.source_sheet, args.source_header_row, args.trial_header_row):
         if v is not None and v < 1:
@@ -461,6 +462,8 @@ def main():
         source, cols, used_header = read_source(book, book.sheet_names[0], args.source_header_row)
         if any(r.get("판별 대상 여부") != "Y" or r.get("DB 조회 상태") != "SUCCESS" for r in source.values()):
             parser.error("1번 시트에 판별 비대상 또는 조회 실패가 있습니다.")
+        if args.iter0_lims and ("Column 설명" not in cols or any(k[0].casefold()!="lims" for k in source)):
+            parser.error("--iter0-lims는 LIMS 전용 03 엑셀에만 사용하세요.")
     print(f"원본 후보 {len(source)}개, 헤더 {used_header}행")
     # 신규 통합 파일의 Trial 시트만 평가. 보류/오류는 참고용이며 중복 집계하지 않는다.
     with pd.ExcelFile(args.trials, engine="openpyxl") as book:
@@ -488,7 +491,7 @@ def main():
             print(f"{s}: 유효 {len(v)}/{len(source)}, 오류/누락 {len(i)}, 원본외 {len(e)}")
     summary, details, review, manual, matrix, pairs = evaluate(
         source, cols, sheets, trials, invalids, groups, extras)
-    rows, issues, summaries = build_code_details(args.checkpoint_dir, details, args.value_separator, args.manual_report)
+    rows, issues, summaries = build_code_details(args.checkpoint_dir, details, args.value_separator, args.manual_report, args.iter0_lims)
     # 임시 파일을 모두 완성한 뒤 최종 위치에 직접 재저장한다.
     # Windows/보안 환경에서 임시 폴더 파일 이동 후 Excel 열기 실패가 보고되어 재저장 방식을 사용.
     from tempfile import TemporaryDirectory
@@ -586,7 +589,7 @@ def summary_codes(values):
     return separator.join(kept) + f" … [외 {len(parts)-len(kept)}개, 상세 시트 참조]"
 
 
-def build_code_details(checkpoint_dir, details, separator, manual_path):
+def build_code_details(checkpoint_dir, details, separator, manual_path, lims=False):
     # Read full values only for selected columns, verify source/profile identity for all rows.
     by_no={str(r["No"]).strip():r for r in details.to_dict("records")}
     if len(by_no)!=len(details): raise ValueError("Duplicate No in Profile")
@@ -627,7 +630,12 @@ def build_code_details(checkpoint_dir, details, separator, manual_path):
                 issues.append({**trace,"Column 설명":r.get("Column 설명",""),"확인사항":"DB 조회 실패" if p["DB 조회 상태"]!="SUCCESS" else "유효 고유값 없음","데이터값":r.get("데이터값","")})
                 continue
             vals = list(dict.fromkeys(vals))
-            common = {**trace, "코드그룹":"", "코드그룹명":"", "코드명":"",
+            label = ""
+            if lims:
+                label = str(r.get("Column 설명","") or "").strip()
+                if label != str(p.get("Column 설명","") or "").strip():
+                    raise ValueError("03 Column 설명과 체크포인트 불일치 No " + no)
+            common = {**trace, "코드그룹":"", "코드그룹명":label, "코드명":"",
                       "원천 데이터 타입":p.get("DB 데이터 타입",""),
                       "원천 데이터 길이":p.get("DB 데이터 길이","")}
             summaries.append({**common, "Column 설명":r.get("Column 설명",""),
@@ -658,7 +666,8 @@ def write_code_outputs(report_path, codes_path, rows, issues, summaries, codes_n
                     ws.cell(row_idx,j).data_type="s"
             if fill_pending:
                 for j in pending:
-                    ws.cell(row_idx,j).fill=yellow
+                    if not values[j-1]:
+                        ws.cell(row_idx,j).fill=yellow
         ws.freeze_panes="A2"
         ws.auto_filter.ref=ws.dimensions
         for i,h in enumerate(headers,1):
@@ -684,7 +693,7 @@ def write_code_outputs(report_path, codes_path, rows, issues, summaries, codes_n
     ws.append(["공통코드 정의후보 컬럼 수",len(summaries)])
     ws.append(["공통코드 정의후보 데이터 행수",len(rows)])
     ws.append(["값 확인 필요 후보 수",len(issues)])
-    ws.append(["상세 생성 기준","안정성기반 Y 또는 수동 Y + DB 조회 성공. 실제 DB 유효 고유값만 추출. 그룹/코드명 미정."])
+    ws.append(["상세 생성 기준","안정성기반 Y 또는 수동 Y + DB 조회 성공. 실제 DB 유효 고유값만 추출. 코드그룹 및 코드명은 후속 작성."])
     for c in ws[ws.max_row]:
         c.alignment=Alignment(vertical="top",wrap_text=True)
     ws.row_dimensions[ws.max_row].height=36
