@@ -1,13 +1,13 @@
 # Iter1 공통코드 후보 생성
 
-2026-12-21 기준. Python 코드는 저장소 최상위에서 같은 날짜가 붙은 파일을 사용한다. 터미널 작업에는 Python, pandas, openpyxl을 사용한다. Langflow에서는 각 컴포넌트의 코드를 편집기에 붙여 넣고 빌드한다. 경로는 실행 환경에서 읽고 쓸 수 있는 경로로 바꾼다.
+2026-12-22 기준. 각 단계에서 아래에 명시된 날짜의 코드를 사용한다. 터미널 작업에는 Python, pandas, openpyxl을 사용한다. Langflow에서는 각 컴포넌트의 코드를 편집기에 붙여 넣고 빌드한다. 경로는 실행 환경에서 읽고 쓸 수 있는 경로로 바꾼다.
 
 ## 이미 DB 조회를 끝냈다면
 
 1. 마지막 조회 또는 재조회가 끝난 폴더에서 manifest.json, profiles.jsonl, excluded.json을 확인한다. 아래 명령의 FLOW1_RESULT를 이 폴더 경로로 바꾼다. DB 재조회는 생략한다.
 2. 기존 03 파일은 보관하고 새 폴더에 생성한다. 이전 2시트 파일은 새 Reader에서 받지 않는다.
 3. Flow 2에서 Reader 코드를 2026-12-21_iter1_profile_read_excel.py로 교체한다. 최신 Builder, Runner, Merger 및 판별 지침을 같이 적용한다. 기존 Iter1 Exporter는 그대로 사용한다. 이전 배치와 입력 구성이 달라지므로 새 실행에는 새 체크포인트 폴더를 지정한다.
-4. 보고서는 최신 2026-12-21_iter1_report.py를 사용한다. 03과 동일한 Flow 1 체크포인트를 지정한다.
+4. 보고서는 최신 2026-12-22_iter1_report.py를 사용한다. 03과 동일한 Flow 1 체크포인트를 지정한다.
 
 ```bash
 python 2026-12-21_iter1_profile_to_excel.py "FLOW1_RESULT" --output "ITER1_run/03_ITER1_DB_Profiled.xlsx"
@@ -89,9 +89,11 @@ Builder의 자동 제외 배치 건수는 모두 0이어야 한다. 전체 실�
 ## 05 판별 보고서와 06 정의 후보 생성
 
 ```bash
-python 2026-12-21_iter1_report.py "ITER1_run/03_ITER1_DB_Profiled.xlsx" "ITER1_run/04_ITER1_판별결과.xlsx" --checkpoint-dir "FLOW1_RESULT" --output "ITER1_run/05_ITER1_판별보고서.xlsx"
+python 2026-12-22_iter1_report.py "ITER1_run/03_ITER1_DB_Profiled.xlsx" "ITER1_run/04_ITER1_판별결과.xlsx" --checkpoint-dir "FLOW1_RESULT" --output "ITER1_run/05_ITER1_판별보고서.xlsx"
 ```
 
 - 05는 03의 첫 시트만 기준으로 3회 판별 결과와 검토 대상을 집계한다. 모델이 N으로 판단한 행은 평가에 포함된다. 사전에 자동 N으로 분리한 행은 포함되지 않는다.
-- 06_ITER1_공통코드_정의후보.xlsx는 같은 폴더에 생성된다. 기본적으로 안정성기반판별 Y인 컬럼을 유효 고유값별로 펼친다. 코드그룹, 코드그룹명, 코드명은 후속 검토에서 채운다.
+- 06_ITER1_공통코드_정의후보.xlsx는 같은 폴더에 생성된다. 기본적으로 안정성기반판별 Y인 컬럼 중 유효한 DB 표본값이 있는 항목을 수록한다.
+  - 1번 공통코드_정의후보_요약은 원본 No별 한 행이며 Column 설명과 고유값 개수가 포함된다. 코드는 /로 구분한다. 값에 /가 있으면 큰따옴표로 묶는다. 셀 한도를 넘으면 생략 개수를 표시한다.
+  - 2번 공통코드_정의후보_상세는 기존 10열로 코드별 한 행이며 앞자리 0을 포함한 전체 값을 보존한다. 코드그룹, 코드그룹명, 코드명은 후속 검토에서 채운다.
 - 이미 같은 이름의 결과가 있으면 새 출력 폴더를 사용한다. 체크포인트와 엑셀, 접속 정보는 내부 실행 환경에만 보관한다.
