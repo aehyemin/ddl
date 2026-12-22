@@ -439,7 +439,7 @@ def main():
     parser.add_argument("--manual-report", type=Path, help="수동검토 완료된 이전 Consistency 파일")
     parser.add_argument("--checkpoint-dir", type=Path, required=True, help="Flow 1 profiles.jsonl 실행폴더")
     parser.add_argument("--trials-ready", action="store_true", help="이전 명령과 호환되는 옵션(현재는 입력 자체가 Trial 시트)")
-    parser.add_argument("--iter0-lims", action="store_true", help="LIMS 전용 재판별. Column 설명을 코드그룹명으로 적용")
+    parser.add_argument("--iter0-lims", action="store_true", help="LIMS/LIMS2 재판별. 06에서 시스템을 LIMS로 통일하고 Column 설명을 코드그룹명으로 적용")
     args = parser.parse_args()
     for v in (args.source_sheet, args.source_header_row, args.trial_header_row):
         if v is not None and v < 1:
@@ -462,8 +462,10 @@ def main():
         source, cols, used_header = read_source(book, book.sheet_names[0], args.source_header_row)
         if any(r.get("판별 대상 여부") != "Y" or r.get("DB 조회 상태") != "SUCCESS" for r in source.values()):
             parser.error("1번 시트에 판별 비대상 또는 조회 실패가 있습니다.")
-        if args.iter0_lims and ("Column 설명" not in cols or any(k[0].casefold()!="lims" for k in source)):
+        if args.iter0_lims and ("Column 설명" not in cols or any(k[0].casefold() not in {"lims","lims2"} for k in source)):
             parser.error("--iter0-lims는 LIMS 전용 03 엑셀에만 사용하세요.")
+        if args.iter0_lims and len({(k[1].strip().casefold(), k[2].strip().casefold()) for k in source}) != len(source):
+            parser.error("LIMS 통합 후 테이블·컬럼 중복이 발생합니다. 02 조회대상을 확인하세요.")
     print(f"원본 후보 {len(source)}개, 헤더 {used_header}행")
     # 신규 통합 파일의 Trial 시트만 평가. 보류/오류는 참고용이며 중복 집계하지 않는다.
     with pd.ExcelFile(args.trials, engine="openpyxl") as book:
@@ -632,6 +634,8 @@ def build_code_details(checkpoint_dir, details, separator, manual_path, lims=Fal
             vals = list(dict.fromkeys(vals))
             label = ""
             if lims:
+                # 03~05 및 체크포인트의 원래 키를 검증한 후 06에만 통합 명칭 적용
+                trace["시스템"] = "LIMS"
                 label = str(r.get("Column 설명","") or "").strip()
                 if label != str(p.get("Column 설명","") or "").strip():
                     raise ValueError("03 Column 설명과 체크포인트 불일치 No " + no)
