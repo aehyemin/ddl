@@ -1,4 +1,6 @@
 """LIMS Iteration 0 조회 대상 생성. Python 3.9+, openpyxl.
+python 2026-12-22_iter0_lims_union.py "원본.xlsx" --output "02.xlsx"
+매핑정의서 생략 시 원본 Column 설명 사용. 코드그룹명 매핑은 추후 별도 진행.
 python 2026-12-22_iter0_lims_union.py "원본.xlsx" "LIMS_매핑정의서.xlsx" --output "02.xlsx"
 원본 2번 시트에서 대상 선정. LIMS 전용 매핑정의서 3번 시트는 이름 보강용.
 """
@@ -142,11 +144,12 @@ def run(source,mapping,output,start,diagnose=False):
             cause="해당 행의 Table 또는 Column 값이 모두 누락됨"
         raise SystemExit(f"조회대상 0개: {cause}. 위 실제값과 헤더 위치를 확인하세요. 출력 파일은 생성하지 않았습니다.")
     labels=defaultdict(list)
-    for n,(table,col,name) in records(mapping,3,MAP):
-        if not table or not col:
-            incomplete.append(["매핑정의서",n,"",table,col,name])
-        else:
-            labels[key(table,col)].append((n,table,col,name))
+    if mapping is not None:
+        for n,(table,col,name) in records(mapping,3,MAP):
+            if not table or not col:
+                incomplete.append(["매핑정의서",n,"",table,col,name])
+            else:
+                labels[key(table,col)].append((n,table,col,name))
 
     wb=Workbook()
     wb.remove(wb.active)
@@ -172,7 +175,9 @@ def run(source,mapping,output,start,diagnose=False):
         candidates=labels.get(k,[])
         names={r[3] for r in candidates if r[3]}
         label=""
-        if len(names)==1:
+        if mapping is None:
+            state="원본 사용"
+        elif len(names)==1:
             label=next(iter(names))
             state="매핑성공"
         elif len(names)>1:
@@ -184,7 +189,7 @@ def run(source,mapping,output,start,diagnose=False):
             add(unmatched,[no,table,col,desc,"속성명 공란" if candidates else "매핑 키 없음"])
         counts[state]+=1
         # --iter0-lims가 이 값을 최종 코드그룹명으로 사용하므로 모호한 이름은 채우지 않는다.
-        add(target,[no,"LIMS",table,col,label,None,None])
+        add(target,[no,"LIMS",table,col,desc if mapping is None else label,None,None])
         tab=tabs[0 if len(versions)==2 else v]
         add(tab,[no,table,col,TITLES[v],n,desc,label,state])
         for version,entries in versions.items():
@@ -205,11 +210,16 @@ def run(source,mapping,output,start,diagnose=False):
         add(stats,[tab.title+" 키",tab.max_row-1])
     add(stats,["중복 제거 행",trace.max_row-1-len(groups)])
     add(stats,["전체 조회 대상 키",len(groups)])
-    for state in ("매핑성공","매핑충돌","미매핑"):
-        add(stats,[state+" 키",counts[state]])
-    for kind in ("원본","매핑정의서"):
-        add(stats,[kind+" 키 누락 행",sum(r[0]==kind for r in incomplete)])
-    add(stats,["정의서에만 존재하는 키",len(labels.keys()-groups.keys())])
+    if mapping is None:
+        for ws in (clash, unmatched, extra):
+            wb.remove(ws)
+        add(stats,["원본 키 누락 행",len(incomplete)])
+    else:
+        for state in ("매핑성공","매핑충돌","미매핑"):
+            add(stats,[state+" 키",counts[state]])
+        for kind in ("원본","매핑정의서"):
+            add(stats,[kind+" 키 누락 행",sum(r[0]==kind for r in incomplete)])
+        add(stats,["정의서에만 존재하는 키",len(labels.keys()-groups.keys())])
     for ws in wb:
         ws.freeze_panes="A2"
         ws.auto_filter.ref=ws.dimensions
@@ -250,6 +260,4 @@ if __name__=="__main__":
     parser.add_argument("--output",type=Path,default=Path("ITER0_LIMS_RE/02_ITER0_LIMS_통합조회대상.xlsx"))
     parser.add_argument("--start-no",type=int,default=1)
     args=parser.parse_args()
-    if not args.diagnose and args.mapping is None:
-        parser.error("원본 다음에 LIMS 매핑정의서를 지정하세요.")
     run(args.source,args.mapping,args.output,args.start_no,args.diagnose)
