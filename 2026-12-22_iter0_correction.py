@@ -105,6 +105,7 @@ class DBCorrectionProfiler(Component):
         StrInput(name="profile_directory",display_name="Profile Directory",required=True),
         StrInput(name="table_fix",display_name="Table Fix",required=True),
         StrInput(name="column_fix",display_name="Column Fix",required=True),
+        StrInput(name="exclude_nos",display_name="Exclude Nos (optional)",required=False,value=""),
         SecretStrInput(name="connection_string",display_name="DB Connection String",required=True),
         IntInput(name="timeout_seconds",display_name="Query Timeout Seconds",value=30),
     ]
@@ -148,6 +149,8 @@ class DBCorrectionProfiler(Component):
             raise ValueError("Check system and correction names")
         if len(original)!=5057 or excluded or sum(o["profile"]["DB 조회 상태"]=="SUCCESS" for o in original)!=5043:
             raise ValueError("Expected 5057 rows including 5043 successes")
+        previous=Counter()
+        excluded_errors={}
         changes=[]
         kept=[]
         keys=set()
@@ -162,8 +165,8 @@ class DBCorrectionProfiler(Component):
             def key():
                 return tuple(norm(p[k]) for k in ("시스템","테이블","컬럼"))
             if p["DB 조회 상태"]=="FAILED":
-                if p.get("DB 조회 오류")!="TABLE_NOT_FOUND_OR_NOT_VISIBLE":
-                    raise ValueError("Unexpected failure type. Recheck input.")
+                reason=str(p.get("DB 조회 오류") or "UNKNOWN").strip().upper()
+                previous[reason]+=1
                 before=[p[k] for k in ("시스템","테이블","컬럼")]
                 sys,tbl,col=key()
                 if (sys,tbl)==(norm(a),norm(b)):
@@ -174,8 +177,9 @@ class DBCorrectionProfiler(Component):
                     action="column"
                 else:
                     action="exclude"
+                    excluded_errors[no]=reason
                 counts[action]+=1
-                changes.append({"No":no,"action":action,"before":before,
+                changes.append({"original_error":reason,"No":no,"action":action,"before":before,
                                 "after":None if action=="exclude" else [p[k] for k in ("시스템","테이블","컬럼")]})
                 if action=="exclude":
                     continue
@@ -186,6 +190,15 @@ class DBCorrectionProfiler(Component):
             kept.append(obj)
         if counts!=Counter(table=8,column=1,exclude=5):
             raise ValueError("Expected table 8, column 1, exclude 5. Found "+str(dict(counts)))
+        # Match corrections by source keys. Never silently drop unrelated failures.
+        supplied=set(filter(None,re.split(r"[,;\s]+",str(getattr(self,"exclude_nos","") or "").strip())))
+        expected=set(excluded_errors)
+        unknown={no:reason for no,reason in excluded_errors.items()
+                 if reason not in {"TABLE_NOT_FOUND_OR_NOT_VISIBLE","COLUMN_NOT_FOUND_OR_NOT_VISIBLE"}}
+        if (supplied and supplied!=expected) or (unknown and not supplied):
+            raise ValueError("제외 후보 No와 오류: "+encoded(excluded_errors)+
+                             " / 신규 5건과 일치하는 경우에만 Exclude Nos에 5개 No를 쉼표로 입력하세요.")
+        self._previous_errors=dict(previous)
         original=kept
         failed=[obj for obj in original if obj["profile"]["DB 조회 상태"]=="FAILED"]
         source=[source_fields(obj,headers) for obj in original]
@@ -358,7 +371,7 @@ class DBCorrectionProfiler(Component):
         merged=[replacement.get(obj["ordinal"],obj) for obj in original]
         errors=Counter(obj["profile"]["DB 조회 오류"] for obj in merged if obj["profile"]["DB 조회 상태"]=="FAILED")
         success=sum(obj["profile"]["DB 조회 상태"]=="SUCCESS" for obj in merged)
-        report={"total":len(merged),"success":success,"failed":len(merged)-success,"retry_count":len(done),"retry_success":sum(obj["profile"]["DB 조회 상태"]=="SUCCESS" for obj in done),"error_counts":dict(errors),"view_retry_count":sum(obj.get("retry_object_type")=="V" for obj in done)}
+        report={"original_errors":self._previous_errors,"total":len(merged),"success":success,"failed":len(merged)-success,"retry_count":len(done),"retry_success":sum(obj["profile"]["DB 조회 상태"]=="SUCCESS" for obj in done),"error_counts":dict(errors),"view_retry_count":sum(obj.get("retry_object_type")=="V" for obj in done)}
         result=work/"result"
         result.mkdir(exist_ok=True)
         atomic_json(result/"manifest.json",manifest)
@@ -373,4 +386,4 @@ class DBCorrectionProfiler(Component):
         atomic_json(result/"retry_report.json",report)
         log("END "+encoded(report))
         self.status=str(result)
-        return DataFrame([{"실행폴더":str(result),"전체":len(merged),"성공":success,"실패":len(merged)-success,"재조회 성공":report["retry_success"],"오류 집계":encoded(dict(errors))}])
+        return DataFrame([{"실행폴더":str(result),"전체":len(merged),"성공":success,"실패":len(merged)-success,"재조회 성공":report["retry_success"],"기존 실패 사유":encoded(self._previous_errors),"오류 집계":encoded(dict(errors))}])
