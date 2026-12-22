@@ -98,7 +98,34 @@ python 2026-12-22_iter1_report.py "ITER1_run/03_ITER1_DB_Profiled.xlsx" "ITER1_r
   - 2번 공통코드_정의후보_상세는 기존 10열로 코드별 한 행이며 앞자리 0을 포함한 전체 값을 보존한다. 코드그룹, 코드그룹명, 코드명은 후속 검토에서 채운다.
 - 이미 같은 이름의 결과가 있으면 새 출력 폴더를 사용한다. 체크포인트와 엑셀, 접속 정보는 내부 실행 환경에만 보관한다.
 
-## Iter0 LIMS만 다시 판별할 때
+## Iter0 최신 매핑정의서 기준 재산출
+
+이미 01이 있으면 02부터 실행한다. 매핑정의서에 제외 테이블이 반영되어 있어 추가 필터링은 하지 않는다.
+
+```powershell
+python 2026-12-22_iter0_extract.py "매핑정의서" --output "01_ITER0_매핑추출.xlsx"
+python 2026-12-22_iter0_prepare.py "01_ITER0_매핑추출.xlsx" --output "02_ITER0_조회대상_분리.xlsx"
+```
+
+- 02는 시스템별 테이블과 컬럼 조합으로 중복을 제거한다. 원천스키마 공란은 허용한다. LIMS1과 LIMS2 공통 조합에는 각각 No를 부여한다. 통계에서 공통 조합은 참고 수치이며 전체에 다시 더하지 않는다.
+- 검토필요 시트에서 같은 시스템의 속성명 충돌, 타입 및 길이 차이, 스키마 차이를 확인한다. 충돌한 속성명은 조회대상에서 공란으로 둔다.
+- 기존 Iter1 Flow 1을 복제하고 2026-12-21_iter1_read_excel.py로 02 첫 시트를 읽는다. Skip Classified OFF, 전체 Max Rows 0. 조회는 2026-12-22_iter0_db_profiler.py, 실패 재조회는 2026-12-22_iter0_db_retry_profiler.py를 사용한다. LIMS1은 LIMS, LIMS2는 LIMS2, EAM·EQUIS·MDM은 각 시스템명과 같은 스키마로 조회한다. Sample Size 100, 새 출력 폴더, 첫 실행 Resume Directory 공란.
+- FLOW1_RESULT는 새 실행의 manifest.json과 profiles.jsonl이 있는 폴더로 바꾼다. 재조회 시 최종 result를 사용한다.
+
+```powershell
+python 2026-12-21_iter1_profile_to_excel.py "FLOW1_RESULT" --output "03_ITER0_DB_Profiled.xlsx"
+```
+
+기존 Iter1 Flow 2에서 새 03의 첫 시트만 3회 판별한다. 새 체크포인트 폴더를 지정하고 실제 04 결과 파일명을 아래에 넣는다.
+
+```powershell
+python 2026-12-22_iter0_report.py "03_ITER0_DB_Profiled.xlsx" "04_ITER0_판별결과.xlsx" --checkpoint-dir "FLOW1_RESULT" --output "05_ITER0_판별보고서.xlsx" --codes-output "06_ITER0_공통코드후보.xlsx"
+```
+
+05 LIMS_비교 시트의 표본 비교는 SQL NULL 및 문자열 null을 뺀 고유값 집합 기준이다. 표본 일치만으로 전체 값이 같다고 판단하지 않는다. 06은 요약과 상세에서 버전을 유지하고 Column 설명을 코드그룹명으로 사용한다. 통합이 필요하면 원본 결과를 보관하고 나중에 별도로 결정한다.
+
+## 과거 방식 참고용 — Iter0 LIMS 단독 통합 (최신 매핑정의서 작업에는 사용하지 않음)
+
 
 원본 테이블 정의서 2번 시트에서 Iteration 0이고 Schema가 LIMS1.0 또는 LIMS2.0인 행을 모은다. LIMS 전용 매핑정의서 3번 시트는 한글 속성명만 제공한다. 이전 매핑정의서 단독 변환기와 달리 원본이 조회 범위를 정한다.
 
