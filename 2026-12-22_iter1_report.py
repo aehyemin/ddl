@@ -571,18 +571,19 @@ def summary_codes(values):
         return v
 
     parts = [quote(v) for v in values]
-    joined = "/".join(parts)
+    separator = " / "
+    joined = separator.join(parts)
     if len(joined.encode("utf-16-le")) <= 65534:
         return joined
     kept = []
     used = 0
     for part in parts:
-        cost = len(part.encode("utf-16-le")) // 2 + bool(kept)
+        cost = len(part.encode("utf-16-le")) // 2 + (len(separator) if kept else 0)
         if used + cost > 32767 - 64:
             break
         kept.append(part)
         used += cost
-    return "/".join(kept) + f" … [외 {len(parts)-len(kept)}개, 상세 시트 참조]"
+    return separator.join(kept) + f" … [외 {len(parts)-len(kept)}개, 상세 시트 참조]"
 
 
 def build_code_details(checkpoint_dir, details, separator, manual_path):
