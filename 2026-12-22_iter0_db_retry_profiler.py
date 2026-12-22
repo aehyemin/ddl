@@ -1,7 +1,7 @@
 # 2026-12-16: 복구 완료 JSONL의 FAILED만 MSSQL 진단 및 재조회.
 # Langflow 단독 컴포넌트. Profile Directory에 recovered 폴더 지정.
 # 기존 SUCCESS 및 원본 파일 보존. 동일 DB 및 기존 표본 크기 검증.
-# VIEW 포함 (읽기 승인된 범위만). Iter0 전용 LIMS1→LIMS, LIMS 및 LIMS2→LIMS2, 테이블=테이블, 컬럼=컬럼으로 정확히 매핑.
+# VIEW 포함 (읽기 승인된 범위만). Iter0 전용 LIMS1→LIMS, LIMS2→LIMS2, 테이블=테이블, 컬럼=컬럼으로 정확히 매핑.
 # Iter0 시스템 별칭을 DB 조회에만 적용. 원본 시스템명 유지.
 # 다른 스키마로 fallback하지 않음. 기존 성공 결과의 스키마는 재검증하지 않음.
 # retry 작업 폴더 고정, OS 파일 잠금으로 동시 실행 방지.
@@ -32,7 +32,9 @@ def iter0_db_schema(value):
     name = "".join(raw.split()).upper()
     if name in ("LIMS1", "LIMS1.0", "LIMS_1.0"):
         return "LIMS"
-    if name in ("LIMS", "LIMS2", "LIMS2.0", "LIMS_2.0"):
+    if name == "LIMS":
+        raise ValueError("기존 통합 02 대신 LIMS1/LIMS2 분리 02를 사용하세요.")
+    if name in ("LIMS2", "LIMS2.0", "LIMS_2.0"):
         return "LIMS2"
     aliases = {
         "ERP": "SAP", "ERP(SAP)": "SAP", "SAP(ERP)": "SAP",
@@ -124,7 +126,7 @@ class DBRetryProfiler(Component):
         headers=manifest["source_headers"]
         n=int(manifest["sample_size"])
         timeout=int(self.timeout_seconds)
-        if manifest.get("iter0_mapping")!=1 or manifest["version"]!=1 or manifest.get("schema_policy")!="iter1_v1" or not 1<=n<=500 or not 1<=timeout<=120:
+        if manifest.get("iter0_mapping")!=2 or manifest["version"]!=1 or manifest.get("schema_policy")!="iter1_v1" or not 1<=n<=500 or not 1<=timeout<=120:
             raise ValueError("Invalid manifest or timeout")
         if len(original)!=manifest["candidate_count"] or len(excluded)!=manifest["excluded_count"]:
             raise ValueError("Source count mismatch")
