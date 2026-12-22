@@ -461,7 +461,7 @@ def main():
         source, cols, used_header = read_source(book, book.sheet_names[0], args.source_header_row)
         if any(r.get("판별 대상 여부") != "Y" or r.get("DB 조회 상태") != "SUCCESS" for r in source.values()):
             parser.error("1번 시트에 판별 비대상 또는 조회 실패가 있습니다.")
-        if "Column 설명" not in cols or any(k[0].upper() not in {"EAM","EQUIS","MDM","LIMS1","LIMS2"} for k in source):
+        if "Column 설명" not in cols or any(k[0].upper() not in {"EAM","EQUIS","MDM","LIMS","LIMS1","LIMS2"} for k in source):
             parser.error("Iter0 분리 조회용 03 파일을 확인하세요.")
     print(f"원본 후보 {len(source)}개, 헤더 {used_header}행")
     # 신규 통합 파일의 Trial 시트만 평가. 보류/오류는 참고용이며 중복 집계하지 않는다.
@@ -615,6 +615,8 @@ def build_code_details(checkpoint_dir, details, separator, manual_path):
             if obj["ordinal"]!=i or no in seen: raise ValueError("Checkpoint ordinal/No mismatch")
             count+=1;seen.add(no)
             system=str(p["시스템"]).strip().upper()
+            if system=="LIMS" and manifest.get("lims_source")=="prefer_v2_keep_v1_only":
+                system="LIMS1"  # 비교표에서만 원래 버전으로 표시한다.
             if system in ("LIMS1","LIMS2"):
                 table,col=(str(p[h]).strip() for h in ("테이블","컬럼"))
                 pair=pairs.setdefault((table.casefold(),col.casefold()),{"테이블":table,"컬럼":col})
