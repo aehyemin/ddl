@@ -71,19 +71,19 @@ def extract(path, out):
             raw = [ws.cell(n,j).value for j in cols]
             if not any(map(compact, raw)):
                 continue
+            # 원천스키마는 식별키가 아니다. 세 키가 원본에서 모두 비면 병합값을 상속하지 않는다.
+            if not any(compact(raw[j]) for j in (3, 5, 6)):
+                counts["excluded"] += 1
+                continue
             values = [ws.cell(merged.get((n,j),n),j).value for j in cols]
             if list(map(header, values)) == list(map(header, HEAD)):
                 continue
             source = list(map(compact, values[3:]))
-            # 독립적인 공란에 앞 행의 값을 임의로 채우지 않는다.
-            if not any(source):
-                counts["excluded"] += 1
-                continue
             if not (source[0] and source[2] and source[3]):
                 counts["partial"] += 1
             append(out, values)
             counts["kept"] += 1
-        print(f"{path.name} / {ws.title} / 헤더 {start}행 / 추출 {counts['kept']} / 원천 4개 공란 제외 {counts['excluded']} / 유지 중 시스템·테이블·칼럼 일부 누락 {counts['partial']}", flush=True)
+        print(f"{path.name} / {ws.title} / 헤더 {start}행 / 추출 {counts['kept']} / 시스템·테이블·칼럼 모두 공란 제외 {counts['excluded']} / 유지 중 시스템·테이블·칼럼 일부 누락 {counts['partial']}", flush=True)
         return counts
     finally:
         book.close()
@@ -137,7 +137,7 @@ def main():
             check.close()
         with dest.open("xb") as target, tmp.open("rb") as src:
             copyfileobj(src, target)
-    print(f"합계 {len(files)}개 파일 / 추출 {totals['kept']}행 / 원천 4개 공란 제외 {totals['excluded']}행 / 유지 중 시스템·테이블·칼럼 일부 누락 {totals['partial']}행")
+    print(f"합계 {len(files)}개 파일 / 추출 {totals['kept']}행 / 시스템·테이블·칼럼 모두 공란 제외 {totals['excluded']}행 / 유지 중 시스템·테이블·칼럼 일부 누락 {totals['partial']}행")
     print(dest)
 
 
