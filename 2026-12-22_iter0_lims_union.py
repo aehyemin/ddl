@@ -189,7 +189,7 @@ def run(source,mapping,output,start,diagnose=False):
             add(unmatched,[no,table,col,desc,"속성명 공란" if candidates else "매핑 키 없음"])
         counts[state]+=1
         # --iter0-lims가 이 값을 최종 코드그룹명으로 사용하므로 모호한 이름은 채우지 않는다.
-        add(target,[no,"LIMS",table,col,desc if mapping is None else label,None,None])
+        add(target,[no,"LIMS2" if v == 2 else "LIMS",table,col,desc if mapping is None else label,None,None])
         tab=tabs[0 if len(versions)==2 else v]
         add(tab,[no,table,col,TITLES[v],n,desc,label,state])
         for version,entries in versions.items():
@@ -209,6 +209,8 @@ def run(source,mapping,output,start,diagnose=False):
     for tab in tabs:
         add(stats,[tab.title+" 키",tab.max_row-1])
     add(stats,["중복 제거 행",trace.max_row-1-len(groups)])
+    add(stats,["LIMS2 조회 키",tabs[0].max_row + tabs[2].max_row - 2])
+    add(stats,["LIMS 조회 키",tabs[1].max_row - 1])
     add(stats,["전체 조회 대상 키",len(groups)])
     if mapping is None:
         for ws in (clash, unmatched, extra):
