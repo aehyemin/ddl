@@ -4,7 +4,7 @@
 # 2026-12-16 성능 개선: 파일 핸들 재사용, 로그 핸들 재사용, 종료 시 fsync.
 # 프로세스 중단 시 flush된 데이터 재개 가능. OS/전원 장애 시 마지막 동기화 이후 데이터 유실 가능.
 # Resume Directory: 이전 실행 폴더 절대경로. 같은 입력/DB/표본 크기만 재개.
-# V3: Iter0 전용 LIMS1→LIMS, LIMS 및 LIMS2→LIMS2, 테이블=테이블, 컬럼=컬럼. 승인된 읽기 전용 DB/VIEW만.
+# V3: Iter0 전용 LIMS1→LIMS, LIMS2→LIMS2, 테이블=테이블, 컬럼=컬럼. 승인된 읽기 전용 DB/VIEW만.
 # Output Directory는 전용 새 경로. 동일 입력은 자동 재개, 완료 후 재조회 없음.
 # OS 잠금 파일 삭제 금지. 이전 버전 폴더 재개 금지.
 # TOP 표본은 전체 분포를 보장하지 않음. 전체 그룹은 Values에 보존.
@@ -31,7 +31,9 @@ def iter0_db_schema(value):
     name = "".join(raw.split()).upper()
     if name in ("LIMS1", "LIMS1.0", "LIMS_1.0"):
         return "LIMS"
-    if name in ("LIMS", "LIMS2", "LIMS2.0", "LIMS_2.0"):
+    if name == "LIMS":
+        raise ValueError("기존 통합 02 대신 LIMS1/LIMS2 분리 02를 사용하세요.")
+    if name in ("LIMS2", "LIMS2.0", "LIMS_2.0"):
         return "LIMS2"
     aliases = {
         "ERP": "SAP", "ERP(SAP)": "SAP", "SAP(ERP)": "SAP",
@@ -161,12 +163,14 @@ class DBProfiler(Component):
         if not 1<=n<=500 or not 1<=timeout<=120:
             raise ValueError("Invalid sample size or timeout")
         source=df.to_dict("records")
+        for record in source:
+            iter0_db_schema(record["시스템"])
         omitted=excluded.to_dict("records")
         fingerprint=hashlib.sha256(encoded({"source":source,"excluded":omitted,"sample_size":n}).encode("utf-8")).hexdigest()
         resume=str(self.resume_directory or "").strip().strip('"')
         root=Path(str(self.output_directory).strip().strip('"')).expanduser().resolve()
         root.mkdir(parents=True,exist_ok=True)
-        folder=Path(resume).expanduser().resolve() if resume else root/("iter0_mapping_"+fingerprint)
+        folder=Path(resume).expanduser().resolve() if resume else root/("iter0_split_"+fingerprint)
         folder.mkdir(parents=True,exist_ok=True)
         with worker_lock(root/"profiler.lock"):
             with worker_lock(folder/"profiler.lock"):
@@ -176,14 +180,14 @@ class DBProfiler(Component):
         resume=(folder/"manifest.json").exists()
         if resume:
             manifest=json.loads((folder/"manifest.json").read_text(encoding="utf-8"))
-            if manifest.get("iter0_mapping")!=1 or manifest.get("version")!=1 or manifest.get("schema_policy")!="iter1_v1" or manifest.get("fingerprint")!=fingerprint or manifest.get("candidate_count")!=len(source):
+            if manifest.get("iter0_mapping")!=2 or manifest.get("version")!=1 or manifest.get("schema_policy")!="iter1_v1" or manifest.get("fingerprint")!=fingerprint or manifest.get("candidate_count")!=len(source):
                 raise ValueError("Resume input/sample mismatch; use original input or new run")
             if not (folder/"profiles.jsonl").is_file() or not (folder/"excluded.json").is_file():
                 raise ValueError("Resume checkpoint files missing")
         else:
             if (folder/"profiles.jsonl").exists():
                 raise ValueError("Checkpoint exists without manifest; use a new output directory")
-            manifest={"iter0_mapping":1,"version":1,"schema_policy":"iter1_v1","fingerprint":fingerprint,"candidate_count":len(source),"excluded_count":len(omitted),"source_headers":required,"sample_size":n,"db_identity":None}
+            manifest={"iter0_mapping":2,"version":1,"schema_policy":"iter1_v1","fingerprint":fingerprint,"candidate_count":len(source),"excluded_count":len(omitted),"source_headers":required,"sample_size":n,"db_identity":None}
             atomic_json(folder/"excluded.json",omitted)
             (folder/"profiles.jsonl").touch(exist_ok=False)
             atomic_json(folder/"manifest.json",manifest)
