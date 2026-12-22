@@ -75,7 +75,7 @@ def model_record(record):
     return item
 
 
-def read_source(path):
+def read_source(path,max_rows=0):
     wb = load_workbook(path, read_only=True, data_only=True)
     try:
         if wb.sheetnames[:3] != ["LLM 판별 대상","LLM 판별 비대상","미존재 및 조회 실패"]:
@@ -87,6 +87,10 @@ def read_source(path):
         records = [dict(zip(headers, ("" if v is None else v for v in row))) for row in rows if any(v is not None for v in row)]
     finally:
         wb.close()
+    if max_rows:
+        if len(records)<max_rows:
+            raise ValueError("Max Rows가 02 판별 대상 수보다 큽니다.")
+        records=records[:max_rows]
     if not records or any(r["판별 대상 여부"]!="Y" or r["DB 조회 상태"]!="SUCCESS" for r in records):
         raise ValueError("LLM 판별 대상 시트를 확인하세요.")
     ids = [str(r["No"]).strip() for r in records]
@@ -217,15 +221,17 @@ if __name__=="__main__":
     p.add_argument("source",type=Path)
     for name in ("nemotron","glm","qwen"):
         p.add_argument(name,type=Path)
+    p.add_argument("--max-rows",type=int,default=0,help="Reader의 Max Rows와 동일하게 지정 (0=전체, 10=첫 10건)")
     p.add_argument("--batch-size",type=int,default=20)
     p.add_argument("--output",type=Path,default=Path("03_ITER0_모델종합.xlsx"))
     a=p.parse_args()
-    if a.batch_size<1 or a.output.exists() or a.output.suffix.lower()!=".xlsx":
+    if a.max_rows<0 or a.batch_size<1 or a.output.exists() or a.output.suffix.lower()!=".xlsx":
         p.error("배치 크기와 새 xlsx 출력 경로를 확인하세요.")
     paths=list(map(journal,[a.nemotron,a.glm,a.qwen]))
     if len(set(paths))!=3:
         p.error("모델별로 서로 다른 응답 파일이 필요합니다.")
-    headers,records,items=read_source(a.source)
+    headers,records,items=read_source(a.source,a.max_rows)
+    print("판별 대상",len(records),"건 / 모델당 예상 배치",(len(items)+a.batch_size-1)//a.batch_size)
     batches=[]
     for number,path in enumerate(paths,1):
         batches.extend(read_model(path,items,a.batch_size,number))
