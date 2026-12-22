@@ -105,12 +105,12 @@ python 2026-12-22_iter1_report.py "ITER1_run/03_ITER1_DB_Profiled.xlsx" "ITER1_r
 1. 아래 명령으로 조회 대상을 만든다. 파일명과 경로는 직접 지정할 수 있다. 원본 번호와 구분해야 하면 끝에 `--start-no 10001`처럼 시작 번호를 지정한다.
 
 ```powershell
-python 2026-12-22_iter0_lims_union.py "원본.xlsx" "LIMS_매핑정의서.xlsx" --output "ITER0_LIMS_RE/02_ITER0_LIMS_통합조회대상.xlsx"
+python 2026-12-22_iter0_lims_union.py "원본.xlsx" --output "ITER0_LIMS_RE/02_ITER0_LIMS_통합조회대상.xlsx"
 ```
 
 2. 통계 시트에서 중복대상 + LIMS1전용 + LIMS2전용 = 전체 조회 대상인지 확인한다. 테이블·컬럼은 앞뒤 공백과 대소문자를 무시한다. 두 버전이 겹치면 LIMS2.0 원본을 우선한다. 원본대조 시트에 선택 이력이 남는다. 원본의 키 누락과 매핑정의서의 키 누락은 별도로 집계한다. 매핑정의서에만 있는 항목은 조회 대상에 추가하지 않는다.
-   - 조회대상 시트의 Column 설명에는 유일한 한글 속성명만 기입한다. 매핑 충돌이나 미매핑이어도 조회 대상에 남으며 해당 명칭은 비워 둔다. 원본 설명은 대조 시트에 보존한다.
-   - 기존 Flow 1은 시스템 LIMS를 물리 스키마 LIMS로 조회한다. LIMS2.0 우선은 원본 행 선택 규칙이며 LIMS2 스키마 조회 규칙과 별개다. 기존 Iter0에서 LIMS2를 교체하기 전 03의 미존재 및 조회 실패 시트와 02의 LIMS2전용 시트를 대조한다.
+   - 원본만 입력하면 Column 설명을 유지한다. 선택적으로 두 번째 인자에 LIMS 매핑정의서를 넣으면 유일한 한글 속성명을 사용하고 미매핑 및 충돌 명칭은 비워 둔다.
+   - 02를 최신 버전으로 다시 생성한다. 공통 및 LIMS2 전용은 LIMS2로, LIMS1 전용은 LIMS로 조회한다. 통계의 스키마별 조회 건수를 확인한다. 03~05는 실제 조회 시스템을 유지한다.
 3. 기존 Iter1 Flow 1에서 Sheet Number 1, Skip Classified OFF, Max Rows 0으로 전체 조회한다. 신규 전용 폴더를 사용하고 재조회 시 최종 병합된 결과 폴더를 사용한다. 아래 FLOW1_RESULT는 그 폴더 경로로 교체한다.
 
 ```powershell
@@ -123,4 +123,4 @@ python 2026-12-21_iter1_profile_to_excel.py "FLOW1_RESULT" --output "ITER0_LIMS_
 python 2026-12-22_iter1_report.py "ITER0_LIMS_RE/03_ITER1_DB_Profiled.xlsx" "ITER0_LIMS_RE/04_ITER1_판별결과.xlsx" --checkpoint-dir "FLOW1_RESULT" --iter0-lims --output "ITER0_LIMS_RE/05_ITER0_LIMS_판별보고서.xlsx" --codes-output "ITER0_LIMS_RE/06_ITER0_LIMS_공통코드후보.xlsx"
 ```
 
-5. 06의 요약과 상세에 Column 설명이 코드그룹명으로 들어간다. 미확정 명칭은 공란이다. 2번 상세 시트에서 헤더를 제외한 A~J열을 기존 Iter0 작업본에 붙여 넣는다. No, 시스템, 테이블, 컬럼, 코드그룹, 코드그룹명, 코드, 코드명, 원천 데이터 타입, 원천 데이터 길이 순서다. 코드의 앞자리 0이 유지되는지 확인한다. 일반 Iter1 실행에서는 --iter0-lims를 생략한다.
+5. 06의 요약과 상세에서만 시스템을 LIMS로 통일한다. 원본만 사용했다면 코드그룹명은 임시 설명이므로 추후 매핑한다. 두 시트에 Column 설명이 코드그룹명으로 들어간다. 미확정 명칭은 공란이다. 2번 상세 시트에서 헤더를 제외한 A~J열을 기존 Iter0 작업본에 붙여 넣는다. No, 시스템, 테이블, 컬럼, 코드그룹, 코드그룹명, 코드, 코드명, 원천 데이터 타입, 원천 데이터 길이 순서다. 코드의 앞자리 0이 유지되는지 확인한다. 일반 Iter1 실행에서는 --iter0-lims를 생략한다.
