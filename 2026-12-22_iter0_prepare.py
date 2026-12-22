@@ -1,6 +1,6 @@
 """01 매핑추출 → 02 Iter0 전용 Flow1 입력. Python 3.9+, openpyxl.
 python 2026-12-22_iter0_prepare.py "01_ITER0_매핑추출.xlsx" --output "02_ITER0_조회대상.xlsx"
-LIMS1과 LIMS2는 끝까지 별도 유지. 전용 DB Profiler 사용 필수.
+매핑정의서 LIMS는 LIMS1로 표준화하고 LIMS2와 별도 유지. 전용 DB Profiler 사용 필수.
 """
 import argparse
 import unicodedata
@@ -23,6 +23,8 @@ def clean(v):
 
 def system(v):
     name=re.sub(r"[\s\u200b\ufeff]+","",unicodedata.normalize("NFKC",clean(v))).upper()
+    if name == "LIMS":
+        return "LIMS1"
     match=re.fullmatch(r"LIMS[ _-]?([12])(?:\.0+)?",name)
     return "LIMS"+match[1] if match else name
 
@@ -64,7 +66,7 @@ def run(path,out,diagnose=False):
     unresolved=0
     print(f"01 입력 {total}행 / 원천시스템 표기별 집계")
     for (raw,s),lines in observed.items():
-        label=s if s in allowed else ("LIMS 버전 미지정" if s=="LIMS" else "미등록 시스템" if s else "시스템 공란")
+        label=s if s in allowed else ("미등록 시스템" if s else "시스템 공란")
         print(f"{raw!r} → {label} / {len(lines)}행 / 01 행 예시 {lines[:5]}")
         if s and s not in allowed:
             unresolved+=len(lines)
