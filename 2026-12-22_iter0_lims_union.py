@@ -4,6 +4,7 @@ python 2026-12-22_iter0_lims_union.py "원본.xlsx" "LIMS_매핑정의서.xlsx" 
 """
 import argparse
 import re
+import unicodedata
 from collections import defaultdict, Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,7 +15,6 @@ from openpyxl.utils import get_column_letter
 
 SOURCE = ["Iteration","Schema","Table","Column","Column 설명"]
 MAP = ["원천테이블","원천칼럼(복수 허용)","속성명(한글)"]
-VERSION = {"lims1.0":1, "lims2.0":2}
 TITLES = {1:"LIMS1.0",2:"LIMS2.0"}
 
 
@@ -27,6 +27,25 @@ def norm(v):
     return "".join(s.split()).casefold().replace("（","(").replace("）",")")
 
 
+def token(value):
+    text = unicodedata.normalize("NFKC", clean(value))
+    return "".join(c for c in text.casefold() if not c.isspace() and unicodedata.category(c)!="Cf")
+
+
+def iteration_zero(value):
+    # Excel 사용자 지정 표시 형식으로 보이는 Iteration 0의 저장값이 숫자 0일 수 있다.
+    return bool(re.fullmatch(r"(?:(?:iteration|itertaion|iter)[_-]?)?0(?:[.]0+)?", token(value)))
+
+
+def version_of(value):
+    match = re.fullmatch(r"lims[_-]?([12])(?:[.]0+)?", token(value))
+    return int(match[1]) if match else None
+
+
+def show_counts(title, counts):
+    print(title, ", ".join(f"{k!r}={v}" for k,v in counts.most_common(15)) or "(없음)")
+
+
 def records(path, number, fields):
     book=load_workbook(path, data_only=True)
     try:
@@ -36,11 +55,14 @@ def records(path, number, fields):
         rows=enumerate(sheet.iter_rows(values_only=True),1)
         for header,row in rows:
             names=[norm(v) for v in row]
+            names=["iteration" if v=="itertaion" else v for v in names]
             matches=[[i for i,n in enumerate(names) if n==norm(field)] for field in fields]
             if all(matches):
                 if any(len(m)!=1 for m in matches):
                     raise ValueError(f"{sheet.title} {header}행 필수 헤더 중복. 대상 열을 확인하세요.")
                 indices=[m[0] for m in matches]
+                print(f"{number}번 시트 {sheet.title!r}, 헤더 {header}행", " ".join(
+                    f"{k}={get_column_letter(j+1)}" for k,j in zip(fields,indices)))
                 break
         else:
             raise ValueError(f"{path.name} {number}번 시트 필수 헤더 확인 필요 {fields}")
@@ -72,27 +94,53 @@ def add(ws,values):
             ws.cell(ws.max_row,j).data_type="s"
 
 
-def run(source,mapping,output,start):
-    if output.exists() or output.suffix.lower()!=".xlsx":
+def run(source,mapping,output,start,diagnose=False):
+    if not diagnose and (output.exists() or output.suffix.lower()!=".xlsx"):
         raise ValueError("새 .xlsx 출력 경로를 지정하세요. 원본과 기존 결과는 덮어쓰지 않습니다.")
     if start<1:
         raise ValueError("--start-no는 1 이상이어야 합니다.")
     groups=defaultdict(lambda:defaultdict(list))
     raw=Counter()
     incomplete=[]
+    iterations, schemas, lims_iterations, zero_schemas = Counter(),Counter(),Counter(),Counter()
+    valid = 0
     for n,(iteration,schema,table,col,desc) in records(source,2,SOURCE):
-        if not re.fullmatch(r"iteration\s*0",iteration,re.I):
+        iterations[iteration]+=1
+        schemas[schema]+=1
+        v=version_of(schema)
+        if v:
+            lims_iterations[iteration]+=1
+        if not iteration_zero(iteration):
             continue
-        v=VERSION.get(norm(schema))
+        zero_schemas[schema]+=1
         if not v:
             continue
         raw[v]+=1
         if not table or not col:
             incomplete.append(["원본",n,schema,table,col,desc])
             continue
+        valid += 1
         groups[key(table,col)][v].append((n,table,col,desc))
+    print(f"원본 {sum(iterations.values())}행 / Iteration 0 {sum(zero_schemas.values())}행 / "
+          f"LIMS 버전 전체 {sum(lims_iterations.values())}행 / 두 조건 일치 {sum(raw.values())}행 / 유효 키 {valid}행")
+    if diagnose or not groups or len(raw)<2:
+        show_counts("Iteration 실제값:",iterations)
+        show_counts("LIMS 버전별 행의 Iteration:",lims_iterations)
+        show_counts("Iteration 0 행의 Schema:",zero_schemas)
+        show_counts("Schema의 LIMS 표기:",Counter({k:v for k,v in schemas.items() if "lims" in token(k)}))
+        print(f"LIMS1.0 {raw[1]}행 / LIMS2.0 {raw[2]}행 / 키 누락 {len(incomplete)}행 / 중복 제거 후 {len(groups)}개")
+    if diagnose:
+        return
     if not groups:
-        raise ValueError("Iteration 0 및 LIMS1.0/LIMS2.0에 해당하는 유효 키가 없습니다.")
+        if not zero_schemas:
+            cause="Iteration 0에 해당하는 행 없음"
+        elif not lims_iterations:
+            cause="LIMS 버전과 일치하는 Schema 없음"
+        elif not raw:
+            cause="LIMS 버전과 Iteration 0의 교집합 없음"
+        else:
+            cause="해당 행의 Table 또는 Column 값이 모두 누락됨"
+        raise SystemExit(f"조회대상 0개: {cause}. 위 실제값과 헤더 위치를 확인하세요. 출력 파일은 생성하지 않았습니다.")
     labels=defaultdict(list)
     for n,(table,col,name) in records(mapping,3,MAP):
         if not table or not col:
@@ -197,8 +245,11 @@ def run(source,mapping,output,start):
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source",type=Path)
-    parser.add_argument("mapping",type=Path)
+    parser.add_argument("mapping",type=Path,nargs="?")
+    parser.add_argument("--diagnose",action="store_true",help="원본 단독 진단. 파일 저장 및 DB 조회 없음")
     parser.add_argument("--output",type=Path,default=Path("ITER0_LIMS_RE/02_ITER0_LIMS_통합조회대상.xlsx"))
     parser.add_argument("--start-no",type=int,default=1)
     args=parser.parse_args()
-    run(args.source,args.mapping,args.output,args.start_no)
+    if not args.diagnose and args.mapping is None:
+        parser.error("원본 다음에 LIMS 매핑정의서를 지정하세요.")
+    run(args.source,args.mapping,args.output,args.start_no,args.diagnose)
