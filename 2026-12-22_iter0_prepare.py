@@ -3,6 +3,7 @@ python 2026-12-22_iter0_prepare.py "01_ITER0_매핑추출.xlsx" --output "02_ITE
 LIMS1과 LIMS2는 끝까지 별도 유지. 전용 DB Profiler 사용 필수.
 """
 import argparse
+import unicodedata
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -21,7 +22,7 @@ def clean(v):
 
 
 def system(v):
-    name=clean(v).upper()
+    name=re.sub(r"[\s\u200b\ufeff]+","",unicodedata.normalize("NFKC",clean(v))).upper()
     match=re.fullmatch(r"LIMS[ _-]?([12])(?:\.0+)?",name)
     return "LIMS"+match[1] if match else name
 
@@ -34,8 +35,10 @@ def add(ws,values):
             cell.data_type="s"
 
 
-def run(path,out):
-    if out.exists() or out.suffix.lower()!=".xlsx":
+def run(path,out,diagnose=False):
+    observed=defaultdict(list)
+    allowed={"LIMS1","LIMS2","MDM","EAM","EQUIS"}
+    if not diagnose and (out.exists() or out.suffix.lower()!=".xlsx"):
         raise ValueError("기존 파일과 다른 새 .xlsx 경로를 지정하세요.")
     book=load_workbook(path,read_only=True,data_only=True)
     groups=defaultdict(list)
@@ -49,14 +52,27 @@ def run(path,out):
             total+=1
             name,typ,length,src,schema,t,c=values
             s=system(src)
+            observed[(str(src or ""),s)].append(i)
             if not (s and clean(t) and clean(c)):
                 missing.append([i,*values])
                 continue
-            if s not in {"LIMS1","LIMS2","MDM","EAM","EQUIS"}:
-                raise ValueError(f"01의 {i}행 원천시스템 확인 필요: {s}. 버전 없는 LIMS는 임의로 통합하지 않습니다.")
+            if s not in allowed:
+                continue
             groups[s,clean(t).casefold(),clean(c).casefold()].append((i,s,values))
     finally:
         book.close()
+    unresolved=0
+    print(f"01 입력 {total}행 / 원천시스템 표기별 집계")
+    for (raw,s),lines in observed.items():
+        label=s if s in allowed else ("LIMS 버전 미지정" if s=="LIMS" else "미등록 시스템" if s else "시스템 공란")
+        print(f"{raw!r} → {label} / {len(lines)}행 / 01 행 예시 {lines[:5]}")
+        if s and s not in allowed:
+            unresolved+=len(lines)
+    print(f"확인 필요 {unresolved}행 / 식별키 누락 {len(missing)}행")
+    if diagnose:
+        return
+    if unresolved:
+        raise SystemExit("원천시스템 확인 필요. 위 표기와 행 번호를 확인하세요. 02 파일은 생성하지 않았습니다.")
     if not groups:
         raise ValueError("조회 가능한 키가 없습니다.")
     wb=Workbook()
@@ -137,5 +153,6 @@ if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("source",type=Path)
     p.add_argument("--output",type=Path,default=Path("02_ITER0_조회대상.xlsx"))
+    p.add_argument("--diagnose",action="store_true",help="원천시스템 표기와 건수만 출력")
     a=p.parse_args()
-    run(a.source,a.output)
+    run(a.source,a.output,a.diagnose)
