@@ -1,6 +1,6 @@
 """01 매핑추출 → 02 Iter0 전용 Flow1 입력. Python 3.9+, openpyxl.
 python 2026-12-22_iter0_prepare.py "01_ITER0_매핑추출.xlsx" --output "02_ITER0_조회대상.xlsx"
-LIMS 공통은 LIMS2 메타데이터 우선. 전용 DB Profiler 사용 필수.
+LIMS1과 LIMS2는 끝까지 별도 유지. 전용 DB Profiler 사용 필수.
 """
 import argparse
 import re
@@ -54,8 +54,7 @@ def run(path,out):
                 continue
             if s not in {"LIMS1","LIMS2","MDM","EAM","EQUIS"}:
                 raise ValueError(f"01의 {i}행 원천시스템 확인 필요: {s}. 버전 없는 LIMS는 임의로 통합하지 않습니다.")
-            group="LIMS" if s in ("LIMS1","LIMS2") else s
-            groups[group,clean(t).casefold(),clean(c).casefold()].append((i,s,values))
+            groups[s,clean(t).casefold(),clean(c).casefold()].append((i,s,values))
     finally:
         book.close()
     if not groups:
@@ -81,12 +80,10 @@ def run(path,out):
         add(omitted,r)
     counts=Counter()
     reviewed=0
-    for no,((family,_,_),items) in enumerate(groups.items(),1):
-        systems={s for _,s,_ in items}
-        logical="LIMS" if len(systems)>1 else next(iter(systems))
-        preferred="LIMS2" if logical=="LIMS" else logical
-        physical={"LIMS1":"LIMS"}.get(preferred,preferred)
-        candidates=[item for item in items if item[1]==preferred]
+    shared={(t,c) for s,t,c in groups if s=="LIMS1" and ("LIMS2",t,c) in groups}
+    for no,((logical,_,_),items) in enumerate(groups.items(),1):
+        physical="LIMS" if logical=="LIMS1" else logical
+        candidates=items
         names={clean(row[0]) for _,_,row in candidates if clean(row[0])}
         chosen=next((item for item in candidates if clean(item[2][0])),candidates[0])
         idx,_,row=chosen
@@ -96,8 +93,6 @@ def run(path,out):
             reason.append("속성명 공란")
         elif len(names)>1:
             reason.append("채택 시스템 속성명 충돌")
-        if len(systems)>1 and {clean(r[0]) for _,s,r in items if s=="LIMS1" and clean(r[0])} - names:
-            reason.append("LIMS 버전 간 속성명 차이")
         if len({(clean(r[1]).casefold(),clean(r[2])) for _,_,r in items})>1:
             reason.append("타입·길이 차이")
         if any(clean(r[4]) and clean(r[4]).casefold()!=physical.casefold() for _,_,r in candidates):
@@ -115,8 +110,9 @@ def run(path,out):
     if trace.max_row-1+len(missing)!=total or target.max_row-1!=sum(counts.values()):
         raise ValueError("입출력 건수 불일치")
     numbers=[("01 입력 행",total),("키 누락 행",len(missing)),("중복 제거 행",total-len(missing)-len(groups)),("조회 대상 키",len(groups)),("검토 필요 키",reviewed)]
-    numbers.extend((s+" 조회 대상 키",counts[s]) for s in ["EAM","EQUIS","MDM","LIMS1","LIMS2","LIMS"])
-    numbers.extend([("물리 LIMS 조회 키",counts["LIMS1"]),("물리 LIMS2 조회 키",counts["LIMS"]+counts["LIMS2"])])
+    numbers.extend((s+" 조회 대상 키",counts[s]) for s in ["EAM","EQUIS","MDM","LIMS1","LIMS2"])
+    numbers.extend([("물리 LIMS 조회 키",counts["LIMS1"]),("물리 LIMS2 조회 키",counts["LIMS2"])])
+    numbers.extend([("LIMS 양쪽 공통 조합 (각각 조회)",len(shared)),("LIMS1 전용 조합",counts["LIMS1"]-len(shared)),("LIMS2 전용 조합",counts["LIMS2"]-len(shared))])
     for title,n in numbers:
         add(stats,[title,n])
         print(title,n)
