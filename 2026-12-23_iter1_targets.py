@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import get_column_letter, column_index_from_string
 
 
 def clean(value):
@@ -45,7 +45,44 @@ def parse_key(s, t):
     return (sys, table.casefold()), table
 
 
-def read_sheet(path, master, iteration, problems):
+def find_exclusion(ws, rows, header, keys, override):
+    # 헤더가 여러 행에 나뉘어도 실제 데이터 첫 행을 건너뛰지 않는다.
+    candidates = {}
+    nearby = []
+    for i in range(max(1,header-5), min(len(rows),header+5)+1):
+        row = rows[i-1]
+        if i>header and re.fullmatch(r"(?:ITERATION|ITER)?[-_]?\d+(?:\.0)?",row[keys[2]-1]):
+            break
+        for j,v in enumerate(row,1):
+            if j in keys:
+                continue
+            # 수집대상_제외_및_추가여부 등 구분 기호가 포함된 표기도 허용
+            name=re.sub("[^가-힣A-Z0-9]", "",v)
+            if not any(word in name for word in ("제외","추가","수집대상")):
+                continue
+            raw=clean(ws.cell(i,j).value)
+            entry=f"{get_column_letter(j)}{i}={raw[:80]!r}"
+            nearby.append(entry)
+            if re.fullmatch(r"수집대상제외(?:여부)?(?:(?:및|또는)?추가(?:여부)?)?",name):
+                candidates.setdefault(j,[]).append(entry)
+            elif i>1 and name in ("제외","제외여부","제외및추가여부") and rows[i-2][j-1]=="수집대상":
+                candidates.setdefault(j,[]).append(entry)
+    if override:
+        col=column_index_from_string(override.strip().upper())
+        if col>ws.max_column or col in keys:
+            raise ValueError("--exclude-col 열이 범위를 벗어나거나 다른 필수 열과 겹칩니다.")
+        print(f"제외 기준 열 직접 지정 {get_column_letter(col)} / {header}행 값 {ws.cell(header,col).value!r}")
+    elif len(candidates)==1:
+        col=next(iter(candidates))
+        print("제외 기준 열",get_column_letter(col),"/ 인식한 헤더",", ".join(candidates[col]))
+    else:
+        print(f"[헤더 진단] {ws.title} / 기본 헤더 {header}행")
+        print("주변 셀:", " | ".join(nearby) or "관련 문구 없음")
+        raise ValueError("제외 기준 열을 하나로 확정할 수 없습니다. 명령어 끝에 --exclude-col K 처럼 실제 열 문자를 지정하세요.")
+    return col
+
+
+def read_sheet(path, master, iteration, problems, override=None):
     book = load_workbook(path, data_only=True)
     grouped = defaultdict(list)
     index = 2 if master else 3
@@ -56,7 +93,7 @@ def read_sheet(path, master, iteration, problems):
         if len(book.worksheets) < index:
             raise ValueError(f"{path.name}에 {index}번 시트 없음")
         ws = book.worksheets[index-1]
-        required = list(map(norm, fields))
+        required = list(map(norm, fields[:3]))
         rows = [[norm(x).lstrip("-–·") for x in row]
                 for row in ws.iter_rows(max_row=min(80,ws.max_row), values_only=True)]
         # 세로 병합된 헤더는 아래쪽 행에서도 검색한다.
@@ -69,12 +106,6 @@ def read_sheet(path, master, iteration, problems):
         best = []
         for n, row in enumerate(rows, 1):
             names = row.copy()
-            if master:
-                for j, name in enumerate(row):
-                    if name == "수집대상제외":
-                        names[j] = required[-1]
-                    elif n > 1 and rows[n-2][j] == "수집대상제외" and name in ("및추가여부","추가여부"):
-                        names[j] = required[-1]
             if sum(f in names for f in required) > sum(f in best for f in required):
                 best, best_n = names, n
             if all(f in names for f in required):
@@ -83,12 +114,7 @@ def read_sheet(path, master, iteration, problems):
                     raise ValueError(f"{ws.title} {n}행 필수 헤더 중복: {duplicates}")
                 cols = [names.index(f)+1 for f in required]
                 if master:
-                    j = cols[-1]-1
-                    print(f"제외 기준 열 {get_column_letter(j+1)} / 인식한 헤더 {row[j]}")
-                    if (row[j] == "수집대상제외" and n < len(rows)
-                            and rows[n][j] in ("및추가여부","추가여부")
-                            and all(rows[n][c-1] in ("",f) for c,f in zip(cols[:3],required[:3]))):
-                        n += 1
+                    cols.append(find_exclusion(ws,rows,n,cols,override))
                 break
         else:
             missing = [v for v,f in zip(fields,required) if f not in best]
@@ -103,7 +129,9 @@ def read_sheet(path, master, iteration, problems):
                     merged[i,rg.min_col] = v
         for i in range(n+1,ws.max_row+1):
             vals = [clean(merged.get((i,c),ws.cell(i,c).value)) for c in cols]
-            if not any(vals):
+            if not any(vals) or (master and not any(vals[:3]) and norm(vals[3]) not in ("제외","추가","대상")):
+                continue
+            if master and list(map(norm, vals[:3]))==required:
                 continue
             s,t,status = vals[0],vals[1],vals[-1]
             def issue(msg):
@@ -215,12 +243,18 @@ def main():
     parser.add_argument("source",type=Path)
     parser.add_argument("--iteration",type=int,default=1)
     parser.add_argument("--output",type=Path)
+    parser.add_argument("--exclude-col",help="마스터의 제외 여부 열 직접 지정 (예: K 또는 AA)")
     args=parser.parse_args()
+    print("수집목록 v3 / 다단 헤더 및 열 직접 지정 지원")
     out=args.output or Path(f"01_ITER{args.iteration}_수집대상테이블.xlsx")
     if out.exists() or out.suffix.lower()!=".xlsx":
         parser.error("기존 파일을 덮어쓰지 않습니다. --output으로 새 xlsx 파일명을 지정하세요.")
     problems=[]
-    master=read_sheet(args.master,True,args.iteration,problems)
+    master=read_sheet(args.master,True,args.iteration,problems,args.exclude_col)
+    flags=Counter(norm(row[3]) or "(공란)" for group in master.values() for row in group)
+    print("선택한 열 집계:", " / ".join(f"{k} {v}건" for k,v in flags.most_common(10)))
+    if not flags.get("제외"):
+        print("[확인] 해당 Iteration 마스터에서 제외 0건. 열 위치를 확인하세요.")
     source=read_sheet(args.source,False,args.iteration,problems)
     inc,exc,missing,stats=reconcile(master,source,problems)
     for title,group in [("불일치·확인필요",problems),("정의서 미등록",missing)]:
