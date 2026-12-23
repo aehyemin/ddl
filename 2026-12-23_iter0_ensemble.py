@@ -173,12 +173,20 @@ def write_excel(path, headers, records, batches):
             else:
                 cells.append(v)
         ws.append(cells)
-    for ws in sheets[:5]:
+    for ws in sheets[:3]+[sheets[4]]:
         ws.freeze_panes="A2"
         append(ws, columns)
     source={str(r["No"]).strip():r for r in records}
     votes={k:[] for k in source}
+    reasons={k:[] for k in source}
     holds=0
+    compare_headers=HEADERS[:5]+MODELS+["최빈판별","안정성기반판별"]
+    hold_sheet=sheets[3]
+    hold_sheet.freeze_panes="E2"
+    for col,width in zip("ABCDEFGHIJKLMNO",[10,14,26,26,30,16,18,18,15,20,18,48,48,48,48]):
+        hold_sheet.column_dimensions[col].width=width
+    append(hold_sheet,compare_headers+["보류사유"]+[m+" 판별근거" for m in MODELS]+["데이터값"])
+    append(sheets[5],compare_headers)
     for r in batches:
         body=r["model_response"].strip()
         if body.startswith("```") and body.endswith("```"):
@@ -190,14 +198,18 @@ def write_excel(path, headers, records, batches):
             label=v["공통코드 여부"].strip()
             votes[key].append(label)
             reason=re.sub(r"[\x00-\x08\x0b-\x0c\x0e-\x1f]"," ",v["판별근거"]).strip()
+            reasons[key].append(reason)
             row=[source[key][k] for k in headers]+[label,reason,r["trial"],r["batch"],""]
             append(sheets[r["trial"]-1],row)
-            if label=="보류":
-                append(sheets[3],row)
-                holds+=1
-    append(sheets[5],["No","시스템","테이블","컬럼","Column 설명",*MODELS,"최빈판별","안정성기반판별"])
     for key,labels in votes.items():
-        append(sheets[5],[source[key][h] for h in HEADERS[:5]] + labels + list(summarize_votes(labels)))
+        mode,stable=summarize_votes(labels)
+        comparison=[source[key][h] for h in HEADERS[:5]]+labels+[mode,stable]
+        append(sheets[5],comparison)
+        if stable=="보류":
+            cause="Y/N 충돌" if "Y" in labels and "N" in labels else "보류 2표 이상"
+            append(hold_sheet,comparison+[cause]+reasons[key]+[source[key]["데이터값"]])
+            holds+=1
+    hold_sheet.auto_filter.ref=f"A1:O{holds+1}"
     append(sheets[6],["모델","Y","N","보류"])
     for i,model in enumerate(MODELS):
         counts=Counter(row[i] for row in votes.values())
@@ -245,5 +257,5 @@ if __name__=="__main__":
     for number,path in enumerate(paths,1):
         batches.extend(read_model(path,items,a.batch_size,number))
     a.output.parent.mkdir(parents=True,exist_ok=True)
-    print("보류 응답 수",write_excel(a.output,headers,records,batches))
+    print("안정성기반판별 보류 컬럼 수",write_excel(a.output,headers,records,batches))
     print(a.output.resolve())
