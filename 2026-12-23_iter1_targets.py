@@ -57,15 +57,43 @@ def read_sheet(path, master, iteration, problems):
             raise ValueError(f"{path.name}에 {index}번 시트 없음")
         ws = book.worksheets[index-1]
         required = list(map(norm, fields))
-        for n, row in enumerate(ws.iter_rows(max_row=min(80,ws.max_row), values_only=True), 1):
-            names = [norm(x).lstrip("-–·") for x in row]
+        rows = [[norm(x).lstrip("-–·") for x in row]
+                for row in ws.iter_rows(max_row=min(80,ws.max_row), values_only=True)]
+        # 세로 병합된 헤더는 아래쪽 행에서도 검색한다.
+        for rg in ws.merged_cells.ranges:
+            if rg.min_col == rg.max_col and rg.min_row <= len(rows):
+                j = rg.min_col-1
+                if rows[rg.min_row-1][j] in required:
+                    for i in range(rg.min_row, min(rg.max_row,len(rows))):
+                        rows[i][j] = rows[rg.min_row-1][j]
+        best = []
+        for n, row in enumerate(rows, 1):
+            names = row.copy()
+            if master:
+                for j, name in enumerate(row):
+                    if name == "수집대상제외":
+                        names[j] = required[-1]
+                    elif n > 1 and rows[n-2][j] == "수집대상제외" and name in ("및추가여부","추가여부"):
+                        names[j] = required[-1]
+            if sum(f in names for f in required) > sum(f in best for f in required):
+                best, best_n = names, n
             if all(f in names for f in required):
-                if any(names.count(f)>1 for f in required):
-                    raise ValueError(f"{ws.title} {n}행 필수 헤더 중복")
+                duplicates = [v for v,f in zip(fields,required) if names.count(f)>1]
+                if duplicates:
+                    raise ValueError(f"{ws.title} {n}행 필수 헤더 중복: {duplicates}")
                 cols = [names.index(f)+1 for f in required]
+                if master:
+                    j = cols[-1]-1
+                    print(f"제외 기준 열 {get_column_letter(j+1)} / 인식한 헤더 {row[j]}")
+                    if (row[j] == "수집대상제외" and n < len(rows)
+                            and rows[n][j] in ("및추가여부","추가여부")
+                            and all(rows[n][c-1] in ("",f) for c,f in zip(cols[:3],required[:3]))):
+                        n += 1
                 break
         else:
-            raise ValueError(f"{ws.title} 필수 헤더 확인 필요: {fields}")
+            missing = [v for v,f in zip(fields,required) if f not in best]
+            hint = f"{best_n}행 기준 " if best else ""
+            raise ValueError(f"{ws.title} {hint}찾지 못한 필수 헤더: {missing}")
         print(f"{label} {path.name} / {index}번 시트 {ws.title} / 헤더 {n}행",flush=True)
         merged = {}
         for rg in ws.merged_cells.ranges:
