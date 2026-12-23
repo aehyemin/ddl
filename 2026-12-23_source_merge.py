@@ -1,5 +1,6 @@
 """Source 폴더의 2번 시트 전체 차수 취합. 원본을 변경하지 않는다.
 python 2026-12-23_source_merge.py "Source" "01_ITER1_수집대상테이블_v8.xlsx"
+동일 시스템·테이블·컬럼에 회색이 하나라도 있으면 버전 통합 전에 전부 제외.
 두 번째 인자 생략 시 전체 취합과 원본 검토본만 작성. --output은 새 폴더.
 """
 from copy import copy
@@ -607,6 +608,7 @@ def match(db,plan,folder):
     status=tab(wb,"02_테이블대조",["시스템","테이블","허용 버전","선정 수","미확정 수","사유"])
     issues=tab(wb,"03_확인필요",["시스템","테이블","컬럼","사유"])
     selected_mixed=tab(wb,"04_대상색상충돌",["시스템","테이블","컬럼","원본파일","원본시트","원본행","감지결과"])
+    extra=tab(wb,"05_회색충돌제외키",["시스템","테이블","컬럼","회색 행 수","추가 제외 비회색 행 수"])
     mixedkeys=set()
     n=missing=blocked=0
     for (sys,t),(name,versions) in plan.items():
@@ -615,14 +617,18 @@ def match(db,plan,folder):
         unresolved=0
         notes=[]
         for v in versions:
+            for col,label,grays,others in db.execute(
+                    "SELECT c,label,grays,others FROM mixed WHERE s=? AND t=? ORDER BY c",(v,t)):
+                if (v,t,col) not in mixedkeys:
+                    put(extra,[v,name,label,grays,others])
+                    mixedkeys.add((v,t,col))
             for col,raw_col,f,ws,line,kind in db.execute(
                     "SELECT raw.c,col,f,ws,n,kind FROM mixed JOIN raw USING(s,t,c) WHERE raw.s=? AND raw.t=? AND valid=1 ORDER BY raw.c,f,n",(v,t)):
-                mixedkeys.add((v,t,col))
                 put(selected_mixed,[v,name,raw_col,f,ws,line,kind])
             rows=db.execute("SELECT c,rec FROM merged WHERE s=? AND t=? ORDER BY c",(v,t)).fetchall()
             if not rows:
                 seen=db.execute("SELECT count(*) FROM raw WHERE s=? AND t=? AND valid=1",(v,t)).fetchone()[0]
-                msg=v+(" 전체 회색" if seen else " Source 미매칭")
+                msg=v+(" 회색 기준으로 전 키 제외" if seen else " Source 미매칭")
                 notes.append(msg)
                 put(issues,[v,name,"",msg])
             for c,raw in rows:
@@ -643,7 +649,8 @@ def match(db,plan,folder):
         blocked+=unresolved
         put(status,[sys,name," / ".join(versions),n-before,unresolved," / ".join(notes)])
     first.auto_filter.ref=f"A1:H{n+1}"
-    print(f"수집 대상 중 색상 충돌 {len(mixedkeys):,}키 (버전 통합 전)")
+    print(f"수집 대상 중 회색 충돌로 제외 {len(mixedkeys):,}키 (버전 통합 전)")
+    extra.auto_filter.ref=f"A1:E{len(mixedkeys)+1}"
     wb.save(folder/"02_ITER1_조회대상.xlsx")
     print(f"테이블 {len(plan)} / 선정 컬럼 {n:,} / 선정 0건 테이블 {missing} / 미확정 {blocked}")
 
@@ -663,7 +670,7 @@ def run(db,files,num,plan,folder):
     db.executescript("""
     CREATE INDEX bykey ON raw(s,t,c);
     CREATE INDEX byfile ON raw(f,n);
-    CREATE TABLE mixed AS SELECT s,t,c FROM raw WHERE valid=1 GROUP BY s,t,c HAVING min(gray)<>max(gray);
+    CREATE TABLE mixed AS SELECT s,t,c,min(col) AS label,sum(gray) AS grays,count(*)-sum(gray) AS others FROM raw WHERE valid=1 GROUP BY s,t,c HAVING min(gray)<>max(gray);
     CREATE INDEX mixedlookup ON mixed(s,t,c);
     INSERT INTO flags SELECT f,n,'색상 충돌' FROM mixed JOIN raw USING(s,t,c) WHERE valid=1;
     """)
@@ -679,9 +686,12 @@ def run(db,files,num,plan,folder):
     fields="schema0,tbl,col,f,ws,n,kind"
     for row in db.execute(f"SELECT {fields} FROM raw WHERE gray=1"): put(excluded,row)
     for row in db.execute(f"SELECT {fields} FROM mixed JOIN raw USING(s,t,c) WHERE valid=1 ORDER BY s,t,c,f,n"): put(mixed,row)
-    cursor=db.execute("SELECT s,t,tbl,col,f,ws,n,rec FROM raw WHERE valid=1 AND gray=0 ORDER BY s,t,c,rowid")
+    additional=db.execute("SELECT coalesce(sum(others),0) FROM mixed").fetchone()[0]
+    cursor=db.execute("""SELECT s,t,tbl,col,f,ws,n,rec FROM raw WHERE valid=1 AND gray=0
+        AND NOT EXISTS (SELECT 1 FROM mixed m WHERE m.s=raw.s AND m.t=raw.t AND m.c=raw.c)
+        ORDER BY s,t,c,rowid""")
     kept=unique=good=pending=0
-    print("회색 제외 후 테이블별 취합 중",flush=True)
+    print("회색 포함 키 전체 제외 후 테이블별 취합 중",flush=True)
     for idx,((sy,t),rows) in enumerate(groupby(cursor,key=lambda r:r[:2]),1):
         items=[]
         for _,_,table,col,f,ws,n,data in rows:
@@ -709,8 +719,8 @@ def run(db,files,num,plan,folder):
             put(prov,[r[x] for x in (*KEYS,"원본파일","원본시트","원본행","처리상태","처리사유","채택값출처컬럼")])
         if idx%200==0: print(f"{idx}개 테이블 / 취합 {good:,}개",flush=True)
     total,grey,bad=db.execute("SELECT count(*),coalesce(sum(gray),0),count(CASE WHEN gray=0 AND valid=0 THEN 1 END) FROM raw").fetchone()
-    if total!=grey+bad+kept or unique!=good+pending: raise ValueError("취합 건수 불일치")
-    metrics=[("전체 원본",total),("회색 제외",grey),("회색 제외 후",total-grey),("비회색 키 오류",bad),
+    if total!=grey+additional+bad+kept or unique!=good+pending: raise ValueError("취합 건수 불일치")
+    metrics=[("전체 원본",total),("회색 원본 행",grey),("충돌로 추가 제외한 비회색 행",additional),("회색 키 제외 후",total-grey-additional),("비회색 키 오류",bad),
              ("중복 제거 행",kept-unique),("고유키",unique),("미확정",pending),("취합 완료",good),
              ("색상 충돌 키(시스템명 정규화 후)",db.execute("SELECT count(*) FROM mixed").fetchone()[0])]
     for row in metrics:
