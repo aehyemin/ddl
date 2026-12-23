@@ -1,6 +1,7 @@
 """Source 폴더의 2번 시트 전체 차수 취합. 원본을 변경하지 않는다.
 python 2026-12-23_source_merge.py "Source" "01_ITER1_수집대상테이블_v8.xlsx"
 동일 시스템·테이블·컬럼에 회색이 하나라도 있으면 버전 통합 전에 전부 제외.
+--targets-only: 지정한 테이블과 허용 버전만 전체 차수에서 취합하고 검토본을 작성한다.
 두 번째 인자 생략 시 전체 취합과 원본 검토본만 작성. --output은 새 폴더.
 """
 from copy import copy
@@ -350,7 +351,7 @@ ALI.update({"Column 설명":("Column 설명","컬럼 설명","Column Description
             "Nullable(Y/N)":("Nullable(Y/K)","Nullable(Y/N)","Nullable")})
 
 
-def scan(path,num,db):
+def scan(path,num,db,allowed=None):
     wb=load_workbook(path,data_only=True)
     try:
         if len(wb.worksheets)<num:
@@ -398,12 +399,23 @@ def scan(path,num,db):
         if "Column 설명" not in mp:
             raise ValueError(f"{path.name}: Column 설명 헤더 확인 필요")
         stat=Counter()
-        for i in range(h+1,ws.max_row+1):
+        endrow=ws.max_row
+        for i in range(h+1,endrow+1):
+            if i%25000==0:
+                print(f"  {path.name} {i:,}/{endrow:,}행 확인 중",flush=True)
             def val(j):
                 return text(ws.cell(anchors.get((i,j),i),j).value)
             schema,table,col=val(s),val(t),val(c)
             if not col and not any(text(ws.cell(i,j).value) for j in range(t,e+1)):
                 continue
+            if allowed is not None:
+                source_table=table
+                if "." in table:
+                    prefix,tail=map(str.strip,table.rsplit(".",1))
+                    if canonical(prefix)==canonical(schema):
+                        source_table=tail
+                if (canonical(schema),source_table.casefold()) not in allowed:
+                    continue
             stat["전체"]+=1
             warnings={label for a,b,label in overlays if a<=i<=b}
             if not all((schema,table,col)):
@@ -457,7 +469,9 @@ def scan(path,num,db):
 def put(ws,values):
     cells=[]
     for v in values:
-        if isinstance(v,str):
+        if v=="":
+            cells.append(None)
+        elif isinstance(v,str):
             if len(v)>32767: raise ValueError(f"{ws.title} 셀 길이 초과")
             cell=WriteOnlyCell(ws,value=v)
             cell.data_type="s"
@@ -655,7 +669,12 @@ def match(db,plan,folder):
     print(f"테이블 {len(plan)} / 선정 컬럼 {n:,} / 선정 0건 테이블 {missing} / 미확정 {blocked}")
 
 
-def run(db,files,num,plan,folder):
+def run(db,files,num,plan,folder,targets_only=False):
+    allowed=None
+    if targets_only:
+        if not plan: raise ValueError("수집 대상 목록 필요")
+        allowed={(v,t) for (_,t),(_,versions) in plan.items() for v in versions}
+        print(f"대상 한정 취합 / {len(plan):,}개 테이블 / 전체 차수",flush=True)
     db.executescript("""
     CREATE TABLE raw(s,t,c,schema0,tbl,col,f,ws,n,kind,gray,valid,rec);
     CREATE TABLE flags(f,n,why);
@@ -663,8 +682,9 @@ def run(db,files,num,plan,folder):
     """)
     stamps={p.name:stamp(p) for p in files}
     stats=[]
-    for path in files:
-        stats.append(scan(path,num,db))
+    for idx,path in enumerate(files,1):
+        print(f"[{idx}/{len(files)}] {path.name} 읽는 중",flush=True)
+        stats.append(scan(path,num,db,allowed))
         db.commit()
         gc.collect()
     db.executescript("""
@@ -692,6 +712,7 @@ def run(db,files,num,plan,folder):
         ORDER BY s,t,c,rowid""")
     kept=unique=good=pending=0
     print("회색 포함 키 전체 제외 후 테이블별 취합 중",flush=True)
+    next_log=10000
     for idx,((sy,t),rows) in enumerate(groupby(cursor,key=lambda r:r[:2]),1):
         items=[]
         for _,_,table,col,f,ws,n,data in rows:
@@ -717,16 +738,19 @@ def run(db,files,num,plan,folder):
         if len(unknown)!=unresolved: raise ValueError("미확정 집계 불일치")
         for r in history:
             put(prov,[r[x] for x in (*KEYS,"원본파일","원본시트","원본행","처리상태","처리사유","채택값출처컬럼")])
-        if idx%200==0: print(f"{idx}개 테이블 / 취합 {good:,}개",flush=True)
+        if idx%200==0 or kept>=next_log:
+            print(f"{idx}개 테이블 / 처리 {kept:,}행 / 취합 {good:,}개",flush=True)
+            next_log=kept+10000
     total,grey,bad=db.execute("SELECT count(*),coalesce(sum(gray),0),count(CASE WHEN gray=0 AND valid=0 THEN 1 END) FROM raw").fetchone()
     if total!=grey+additional+bad+kept or unique!=good+pending: raise ValueError("취합 건수 불일치")
-    metrics=[("전체 원본",total),("회색 원본 행",grey),("충돌로 추가 제외한 비회색 행",additional),("회색 키 제외 후",total-grey-additional),("비회색 키 오류",bad),
+    metrics=[("대상 테이블 원본" if targets_only else "전체 원본",total),("회색 원본 행",grey),("충돌로 추가 제외한 비회색 행",additional),("회색 키 제외 후",total-grey-additional),("비회색 키 오류",bad),
              ("중복 제거 행",kept-unique),("고유키",unique),("미확정",pending),("취합 완료",good),
              ("색상 충돌 키(시스템명 정규화 후)",db.execute("SELECT count(*) FROM mixed").fetchone()[0])]
     for row in metrics:
         put(summary,row)
         print(*row,flush=True)
-    wb.save(folder/"Source_전체취합.xlsx")
+    print("취합 파일 저장 중",flush=True)
+    wb.save(folder/("Source_대상취합.xlsx" if targets_only else "Source_전체취합.xlsx"))
     db.executescript("CREATE INDEX matchkey ON merged(s,t,c); CREATE INDEX byflag ON flags(f,n);")
     if plan: match(db,plan,folder)
     copy_source(files,db,num,folder/"Source_검토원본.xlsx",stamps)
@@ -738,7 +762,10 @@ def main():
     parser.add_argument("targets",nargs="?",type=Path)
     parser.add_argument("--sheet",type=int,default=2)
     parser.add_argument("--output",type=Path,default=Path("ITER1_Source_result"))
+    parser.add_argument("--targets-only",action="store_true",help="전체 차수에서 대상 시스템·테이블만 취합 및 검토")
     args=parser.parse_args()
+    if args.targets_only and not args.targets:
+        parser.error("--targets-only 사용 시 수집 대상 파일 필요")
     dest=args.output.resolve()
     if dest.exists() or args.sheet<1:
         parser.error("새 출력 폴더와 1 이상의 시트 번호가 필요합니다.")
@@ -752,7 +779,7 @@ def main():
         folder=Path(tmp)/"out"
         folder.mkdir()
         with closing(sqlite3.connect(Path(tmp)/"source.db")) as db:
-            run(db,files,args.sheet,plan,folder)
+            run(db,files,args.sheet,plan,folder,args.targets_only)
         for f in folder.glob("*.xlsx"):
             with closing(load_workbook(f,read_only=True)) as check:
                 if not check.sheetnames: raise ValueError(f.name)
