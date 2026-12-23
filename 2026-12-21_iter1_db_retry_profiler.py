@@ -1,13 +1,8 @@
-# 2026-12-16: 복구 완료 JSONL의 FAILED만 MSSQL 진단 및 재조회.
-# Langflow 단독 컴포넌트. Profile Directory에 recovered 폴더 지정.
-# 기존 SUCCESS 및 원본 파일 보존. 동일 DB 및 기존 표본 크기 검증.
-# VIEW 포함 (읽기 승인된 범위만). 시스템=스키마, 테이블=테이블, 컬럼=컬럼으로 정확히 매핑.
-# ITER1 시스템 별칭을 DB 조회에만 적용. 원본 시스템명 유지.
-# 다른 스키마로 fallback하지 않음. 기존 성공 결과의 스키마는 재검증하지 않음.
-# retry 작업 폴더 고정, OS 파일 잠금으로 동시 실행 방지.
-# retry.lock 삭제 금지. 타임아웃 후 worker 종료 시 동일 버튼으로 재개.
-# 결과: recovered 폴더 하위 iter1_retry_v1/result, 기존 Excel 변환기 사용.
-# 고객사 환경 내부에서만 실행. 로그에 데이터값/식별자/접속정보 미출력.
+# ITER1 통합 재조회. Profile Directory에는 profiles.jsonl이 있는 완료 폴더 지정.
+# SAP COSP/COOI 실패는 SAPFI로 직접 조회. SRM 지정 테이블의 미존재 컬럼은 실패로 보존.
+# 기존 성공 및 VALUE_TOO_LONG 보존. 원본 시스템명과 순서 유지.
+# 동일 입력으로 재실행하면 중단 지점부터 재개. retry.lock 삭제 금지.
+# Excel 변환기 입력은 실행폴더 하위 iter1_retry_v3/result.
 import json
 import hashlib
 import os
@@ -41,6 +36,25 @@ def iter1_db_schema(value):
     if name in ("BCMS","BSCM","CAMS","CRMS","EAM","EQUIS","LIMS","LIMS2","SAP","SCP","SRM","SFDC","LAS","ESH"):
         return name
     return aliases.get(name, raw)
+
+
+def retry_route(profile):
+    """Return the lookup route without changing the original profile."""
+    if profile["DB 조회 상태"] != "FAILED":
+        return "preserve"
+    error = str(profile.get("DB 조회 오류", "")).strip().upper()
+    if error == "VALUE_TOO_LONG":
+        return "preserve"
+    system = iter1_db_schema(profile.get("시스템"))
+    parts = str(profile.get("테이블", "")).strip().rsplit(".", 1)
+    prefix = iter1_db_schema(parts[0]).upper() if len(parts) == 2 else system
+    table = parts[-1].strip().upper()
+    if system == "SAP" and prefix in ("SAP", "SAPFI") and table in ("COSP", "COOI"):
+        return "sapfi"
+    if (system == prefix == "SRM" and table in ("ESPINDT", "ESIFCST")
+            and error in ("COLUMN_NOT_FOUND", "COLUMN_NOT_FOUND_OR_NOT_VISIBLE")):
+        return "srm_missing"
+    return "normal"
 
 
 def ident(s):
@@ -102,7 +116,7 @@ def declared_length(base_type, max_length):
 
 class DBRetryProfiler(Component):
     display_name="DB Retry Profiler"
-    description="Diagnose and retry FAILED profiles only, with resumable OS-locked checkpoint"
+    description="ITER1 v3 통합 재조회 (SAPFI 포함, SRM 지정 미존재 컬럼 보존)"
     name="DBRetryProfiler"
     inputs=[
         StrInput(name="profile_directory",display_name="Profile Directory",required=True),
@@ -136,9 +150,9 @@ class DBRetryProfiler(Component):
         for i,obj in enumerate(original,1):
             if obj["ordinal"]!=i or obj["profile"]["DB 조회 상태"] not in ("SUCCESS","FAILED"):
                 raise ValueError("Source checkpoint invalid")
-        failed=[obj for obj in original if obj["profile"]["DB 조회 상태"]=="FAILED" and obj["profile"].get("DB 조회 오류")!="VALUE_TOO_LONG"]
+        failed=[obj for obj in original if retry_route(obj["profile"]) in ("normal","sapfi")]
         source_digest=digest({"manifest":manifest,"excluded":excluded,"records":original})
-        work=src/"iter1_retry_v2"
+        work=src/"iter1_retry_v3"
         work.mkdir(exist_ok=True)
         with worker_lock(work/"retry.lock"):
             return self._retry(pyodbc,work,manifest,excluded,original,failed,headers,n,timeout,source_digest)
@@ -226,7 +240,9 @@ class DBRetryProfiler(Component):
                                 schema_name=iter1_db_schema(system_name)
                                 if not schema_name:
                                     raise RetryReason("INVALID_IDENTIFIER")
-                                if len(parts)==2 and iter1_db_schema(parts[0]).casefold()!=schema_name.casefold():
+                                if retry_route(old["profile"]) == "sapfi":
+                                    schema_name="SAPFI"
+                                elif len(parts)==2 and iter1_db_schema(parts[0]).casefold()!=schema_name.casefold():
                                     raise RetryReason("SOURCE_SCHEMA_CONFLICT")
                                 tbl=parts[-1].strip()
                                 sql=("SELECT s.name,o.name,o.type FROM sys.objects o JOIN sys.schemas s ON s.schema_id=o.schema_id "
@@ -300,6 +316,8 @@ class DBRetryProfiler(Component):
         errors=Counter(obj["profile"]["DB 조회 오류"] for obj in merged if obj["profile"]["DB 조회 상태"]=="FAILED")
         success=sum(obj["profile"]["DB 조회 상태"]=="SUCCESS" for obj in merged)
         report={"total":len(merged),"success":success,"failed":len(merged)-success,"retry_count":len(done),"retry_success":sum(obj["profile"]["DB 조회 상태"]=="SUCCESS" for obj in done),"error_counts":dict(errors),"view_retry_count":sum(obj.get("retry_object_type")=="V" for obj in done)}
+        report["sapfi_retry_count"]=sum(retry_route(obj["profile"])=="sapfi" for obj in failed)
+        report["srm_missing_skipped"]=sum(retry_route(obj["profile"])=="srm_missing" for obj in original)
         result=work/"result"
         result.mkdir(exist_ok=True)
         atomic_json(result/"manifest.json",manifest)
@@ -314,4 +332,4 @@ class DBRetryProfiler(Component):
         atomic_json(result/"retry_report.json",report)
         log("END "+encoded(report))
         self.status=str(result)
-        return DataFrame([{"실행폴더":str(result),"전체":len(merged),"성공":success,"실패":len(merged)-success,"재조회 성공":report["retry_success"],"오류 집계":encoded(dict(errors))}])
+        return DataFrame([{"실행폴더":str(result),"전체":len(merged),"성공":success,"실패":len(merged)-success,"재조회 대상":len(failed),"SAPFI 재조회":report["sapfi_retry_count"],"SRM 미존재 제외":report["srm_missing_skipped"],"재조회 성공":report["retry_success"],"오류 집계":encoded(dict(errors))}])
