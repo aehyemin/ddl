@@ -6,5 +6,5 @@ ZIP 전체를 풀고 이 폴더에서 실행하세요. 두 차수가 공유하�
 
 | 항목 | 역할 |
 |---|---|
-| [common-code](common-code/INDEX.MD) | 공통코드 판별 |
-| [sap-dictionary](sap-dictionary/INDEX.MD) | SAP 사전 자료 |
+| [common-code](common-code/index.md) | 공통코드 판별 |
+| [sap-dictionary](sap-dictionary/index.md) | SAP 사전 자료 |
